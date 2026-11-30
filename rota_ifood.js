@@ -240,11 +240,36 @@ module.exports = function instalarRotaIfood(ctx) {
       }
     } catch (e) { console.error('[ROTA] aviso disponivel:', e.message); }
   }
-  // Grupo SECUNDARIO: "Pedido em Preparo" da rota (bairros 1a/2a...). A rota nao tem horario previsto: e lancada quando a loja marca Pronto
+  // "Pedido em Preparo" da rota (PIX e iFood). A rota ja nasce em_preparo (nao passa pelo PUT /orders do pedido normal),
+  // entao o aviso sai daqui: grupo PRINCIPAL do WhatsApp e Telegram (grupo + motoboys online), como no pedido normal.
+  // A rota nao tem horario previsto: e lancada quando a loja marca Pronto.
+  async function avisarRotaPreparoPrincipal(rotaId) {
+    try {
+      const ps = vivos(await pedidosDaRota(rotaId)); if (!ps.length) return; const p1 = ps[0];
+      const loja = ctx.txtPuro(p1.loja_name) || p1.loja_user; const n = ps.length;
+      const T = 'ROTA ' + nomeTipo(p1), nomeRota = loja + ' (rota com ' + n + ' entregas)';
+      const linhas = ps.map((p, i) => '🏠 ' + (i + 1) + 'ª entrega: ' + (p.bairro_destino || '-')).join('\n');
+      const lanc = '⏰ Lançamento quando a loja marcar Pronto';
+      if (bot) {
+        const msgTg = '🔥 Pedido em Preparo! – ' + T + '\n' + lanc + '\n\nPedido #' + p1.id + ' - ' + nomeRota + '\n\nDistância total: ' + fmtKm(soma(ps, 'distancia')) +
+          '\n\nMotoboy ganha: ' + fmtR(soma(ps, 'valor_motoboy')) + ' (total da rota)\n\n📍 Coleta: ' + ctx.bairroColeta(p1) + '\n' + linhas;
+        const g = process.env.TELEGRAM_GROUP_ID; if (g) bot.sendMessage(g, msgTg).catch(() => {});
+        const mbs = await pool.query("SELECT telegram_id FROM users WHERE role='motoboy' AND online=true AND telegram_id IS NOT NULL AND (blocked IS NOT TRUE) AND (blocked_until IS NULL OR blocked_until <= (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT)");
+        mbs.rows.forEach((mb) => bot.sendMessage(mb.telegram_id, msgTg).catch(() => {}));
+      }
+      const url = process.env.BOT_URL, sec = process.env.BOT_SECRET;
+      if (url && sec) {
+        const msgG = '🔥 Pedido em Preparo! – ' + T + '\n' + lanc + '\n📦 Pedido #' + p1.id + ' — ' + nomeRota + '\n📍 Coleta: ' + ctx.bairroColeta(p1) + '\n' + linhas;
+        axios.post(url + '/api/send-group-message', { message: msgG }, { headers: { 'x-bot-secret': sec } }).catch((e) => console.error('[ROTA] grupo preparo:', e.message));
+      }
+    } catch (e) { console.error('[ROTA] aviso preparo principal:', e.message); }
+  }
+  // Grupo SECUNDARIO: "Pedido em Preparo" da rota (bairros 1a/2a...). Desligado desde 20/11 (index.js: _PREPARO_NO_GRUPO2)
   async function avisarRotaPreparo(rotaId) {
+    avisarRotaPreparoPrincipal(rotaId);
     try {
       const url = process.env.BOT_URL, sec = process.env.BOT_SECRET; if (!url || !sec || !ctx.msgPreparoSecundario) return;
-      if (ctx.preparoNoGrupo2 !== true) return; // "Pedido em Preparo" nao vai mais ao grupo secundario (index.js: _PREPARO_NO_GRUPO2)
+      if (ctx.preparoNoGrupo2 !== true) return; // "Pedido em Preparo" nao vai mais ao grupo secundario (so o secundario; principal e Telegram saem acima)
       const ps = vivos(await pedidosDaRota(rotaId)); if (!ps.length) return; const p1 = ps[0];
       if (ctx.grupo2Permitido && !ctx.grupo2Permitido(p1)) return;
       const loja = ctx.txtPuro(p1.loja_name) || p1.loja_user;
