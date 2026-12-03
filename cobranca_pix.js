@@ -2,7 +2,7 @@
 // 7 dias gratis na primeira vez que a loja liga). O robo do WhatsApp DA LOJA manda pro cliente os itens,
 // o endereco e quanto/como pagar. No "💸 PIX" (pix_direto) vai junto o Pix copia e cola + QR Code com a
 // chave da propria loja (o dinheiro cai direto na conta dela).
-// Quando envia: pedido do cardapio -> automatico quando a loja aceita (em_preparo); pedido criado pela loja ->
+// Quando envia: pedido do cardapio -> automatico assim que chega (se falhar, de novo quando a loja aceita); pedido criado pela loja ->
 // caixinha no "Novo pedido" (na hora) ou botao "Enviar confirmacao" no pedido. Nao vale p/ iFood nem rota.
 // Cada envio cobrado vira lucro no caixa do admin (platform_wallet/platform_events). Nada depende do admin.
 
@@ -184,7 +184,7 @@ module.exports = function instalarCobrancaPix(ctx) {
     const tp = o.tipo_pagamento;
     const onde = retirada ? 'na retirada' : 'ao motoboy na entrega';
     let pix = false;
-    if (tp === 'pix') m += '💳 *Pagamento online já confirmado* ✅\n';
+    if (tp === 'pix') m += '💳 *Pagamento online* (pelo link de pagamento do pedido)\n';
     else if (!(valor > 0)) m += '💰 Nada a pagar na entrega ✅\n';
     else if (tp === 'pix_direto') {
       if (loja.cobpix_chave && loja.cobpix_nome) { m += '💸 *Pagamento no PIX: ' + reais(valor) + '*\nRecebedor: *' + loja.cobpix_nome + '*\nCopie o código da próxima mensagem e cole no app do banco, em *Pix Copia e Cola* (ou leia o QR Code). Confira o nome do recebedor antes de pagar e mande o comprovante aqui.\n'; pix = true; }
@@ -271,17 +271,19 @@ module.exports = function instalarCobrancaPix(ctx) {
     } catch (e) { res.status(400).json({ error: e.message }); }
   });
 
-  // Pedido do cardapio: automatico quando a loja aceita (em preparo)
-  async function aoPreparar(order) {
+  // Pedido do cardapio: automatico assim que chega (aoChegar). Se falhar (ex: robo dormindo), tenta de novo quando a
+  // loja aceita (aoPreparar). A trava no pedido garante uma confirmacao so.
+  async function aoPreparar(order, espera) {
     try {
       if (!order || order.plataforma !== 'cardapio' || !order.telefone_cliente || order.so_cardapio || order.rota_id || order.tipo_pagamento === 'ifood') return;
       const lr = await pool.query("SELECT cobpix_ativo FROM users WHERE username=$1 AND role='loja'", [order.loja_user]);
       if (!lr.rows.length || !lr.rows[0].cobpix_ativo) return;
-      await enviarConfirmacao(order, { espera: 4000 });
+      await enviarConfirmacao(order, { espera: espera === undefined ? 4000 : espera });
     } catch (e) { console.error('[CONFIRMACAO WPP] pedido #' + (order && order.id) + ':', e.message); }
   }
 
-  return { aoPreparar, enviarConfirmacao, montarMensagem, gerarPixCopiaCola, normalizarChave };
+  const aoChegar = (order) => aoPreparar(order, 0);
+  return { aoChegar, aoPreparar, enviarConfirmacao, montarMensagem, gerarPixCopiaCola, normalizarChave };
 };
 module.exports.gerarPixCopiaCola = gerarPixCopiaCola;
 module.exports.normalizarChave = normalizarChave;

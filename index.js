@@ -1523,6 +1523,8 @@ app.post('/orders', async (req, res) => {
       }
     } catch(eBotColCriado) { console.error('[BOT] Erro geral WhatsApp coleta criado:', eBotColCriado.message); }
   }
+  // Premium Confirmacao no WhatsApp: pedido do cardapio -> confirmacao + cobranca pro cliente assim que chega (cobranca_pix.js)
+  if (_cobpix && pedido && pedido.plataforma === 'cardapio') { _cobpix.aoChegar(pedido).catch(function () {}); }
   res.json(pedido);
 });
 
