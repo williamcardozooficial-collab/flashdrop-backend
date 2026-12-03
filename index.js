@@ -1780,11 +1780,11 @@ Motoboy ganha: R$ ${parseFloat(order.valor_motoboy).toFixed(2)}
         const clientePhone = order.telefone_cliente;
         if (clientePhone) {
           // Busca a loja_user para verificar o nÃºmero registrado
-            const endereco = [order.endereco_entrega, order.complemento_entrega, order.bairro_destino].filter(Boolean).join(', ');
+            const endereco = _enderecoCliente(order);
             const msgPrep = '📋 Pedido confirmado! #' + order.id + '\n\n' +
               'Seu pedido foi recebido com sucesso e já está em preparação. 🧑‍🍳🍔\n\n' +
               '📍 Endereço de entrega: ' + endereco + '\n' +
-              '💰 Forma de pagamento: ' + order.tipo_pagamento + '\n' + '⏱️ Tempo estimado de preparo: 40 a 90 minutos' + '\n\n' +
+              '💰 Forma de pagamento: ' + _nomePagamento(order.tipo_pagamento) + '\n' + '⏱️ Tempo estimado de preparo: 40 a 90 minutos' + '\n\n' + _avisoComprovante(order) +
               '⏳ Agora é só aguardar, em breve seu pedido ficará pronto para envio! 🎉';
             axios.post(lojaBotUrl + '/api/send-message',
               { lojaId: String(order.loja_user), phone: clientePhone, message: msgPrep },
@@ -5252,17 +5252,29 @@ app.get('/motoboys/auto-offline/status', function(req, res) {
   res.json(Object.assign({ regras: { online_max_min: MOTOBOY_ONLINE_MAX_MIN, fantasma_min: MOTOBOY_FANTASMA_MIN, pedido_parado_h: MOTOBOY_PEDIDO_PARADO_H } }, _autoOfflineStatus));
 });
 
+// Mensagem "Pedido confirmado" pro cliente: endereco sem bairro repetido, nome da forma de pagamento e destaque do comprovante no PIX
+function _enderecoCliente(o) {
+  const base = String(o.endereco_entrega || '');
+  const bairro = o.bairro_destino && base.toLowerCase().indexOf(String(o.bairro_destino).toLowerCase()) === -1 ? o.bairro_destino : null;
+  return [base, o.complemento_entrega, bairro].filter(Boolean).join(', ');
+}
+function _nomePagamento(tp) {
+  return ({ pix_direto: '💸 PIX', pix: 'Pix / pagamento online', dinheiro: 'Dinheiro', maquina: 'Cartão (maquininha)', cartao_credito: 'Cartão (maquininha)', cartao_debito: 'Cartão (maquininha)', cartao_aproximacao: 'Cartão por aproximação', ifood: 'iFood' })[tp] || tp || '-';
+}
+function _avisoComprovante(o) {
+  return o && o.tipo_pagamento === 'pix_direto' ? '🧾📎 *IMPORTANTE: depois de pagar o PIX, ENVIE O COMPROVANTE AQUI nesta conversa!* 👇\n⚠️ Sem o comprovante a loja não consegue confirmar o seu pagamento.\n\n' : '';
+}
 // Rota PIX: avisos ao cliente que o PIX normal recebe no PUT /orders ("em preparo" e "coletado" com o codigo de entrega).
 // A rota cria e coleta as entregas direto no banco, entao manda por aqui, com os mesmos textos e destinos do PUT /orders.
 const _LOJA_BOT_URL_ROTA = 'https://flashdrop-loja-bot-production.up.railway.app', _LOJA_BOT_SECRET_ROTA = 'flashdrop-loja-bot-secret';
 function _avisoClienteRotaPreparo(order) {
   try {
     if (!order || !order.telefone_cliente) return;
-    const endereco = [order.endereco_entrega, order.complemento_entrega, order.bairro_destino].filter(Boolean).join(', ');
+    const endereco = _enderecoCliente(order);
     const msgPrep = '📋 Pedido confirmado! #' + order.id + '\n\n' +
       'Seu pedido foi recebido com sucesso e já está em preparação. 🧑‍🍳🍔\n\n' +
       '📍 Endereço de entrega: ' + endereco + '\n' +
-      '💰 Forma de pagamento: ' + order.tipo_pagamento + '\n' + '⏱️ Tempo estimado de preparo: 40 a 90 minutos' + '\n\n' +
+      '💰 Forma de pagamento: ' + _nomePagamento(order.tipo_pagamento) + '\n' + '⏱️ Tempo estimado de preparo: 40 a 90 minutos' + '\n\n' + _avisoComprovante(order) +
       '⏳ Agora é só aguardar, em breve seu pedido ficará pronto para envio! 🎉';
     axios.post(_LOJA_BOT_URL_ROTA + '/api/send-message', { lojaId: String(order.loja_user), phone: order.telefone_cliente, message: msgPrep }, { headers: { 'x-bot-secret': _LOJA_BOT_SECRET_ROTA } }).catch(e => console.error('[ROTA PIX] em_preparo cliente:', e.message));
   } catch (e) { console.error('[ROTA PIX] aviso preparo cliente:', e.message); }
