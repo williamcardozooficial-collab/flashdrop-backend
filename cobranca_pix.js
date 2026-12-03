@@ -93,8 +93,10 @@ module.exports = function instalarCobrancaPix(ctx) {
     const agora = Date.now();
     const pagoAte = parseInt(u.cobpix_pago_ate, 10) || 0;
     const ativo = !!u.cobpix_ativo;
+    const valido = pagoAte > agora;
     return {
-      preco: PRECO, ativo, valido: ativo && pagoAte > agora, suspenso: ativo && pagoAte <= agora,
+      preco: PRECO, ativo, automatico: ativo, valido, suspenso: ativo && !valido,
+      dias_restantes: valido ? Math.ceil((pagoAte - agora) / 86400000) : 0,
       pago_ate: pagoAte || null, nome: u.cobpix_nome || '', tipo: u.cobpix_tipo || '', chave: u.cobpix_chave || '',
       tem_dados: !!(u.cobpix_nome && u.cobpix_tipo && u.cobpix_chave)
     };
@@ -102,7 +104,7 @@ module.exports = function instalarCobrancaPix(ctx) {
   async function lojaDe(req, res) {
     const lj = tokenDe(req, 'loja');
     if (!lj) { res.status(401).json({ error: 'Faça login de novo na loja.' }); return null; }
-    const r = await pool.query("SELECT id, username, credit, cobpix_ativo, cobpix_pago_ate, cobpix_nome, cobpix_tipo, cobpix_chave FROM users WHERE id=$1 AND role='loja'", [lj.id]);
+    const r = await pool.query("SELECT id, username, name, credit, cobpix_ativo, cobpix_pago_ate, cobpix_nome, cobpix_tipo, cobpix_chave FROM users WHERE id=$1 AND role='loja'", [lj.id]);
     if (!r.rows.length) { res.status(404).json({ error: 'Loja não encontrada.' }); return null; }
     return r.rows[0];
   }
@@ -116,6 +118,11 @@ module.exports = function instalarCobrancaPix(ctx) {
     const ate = maisUmMes(base);
     await pool.query('UPDATE users SET cobpix_pago_ate=$1 WHERE id=$2', [ate, u.id]);
     try { await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao) VALUES ($1,$2,$3,$4)', [u.id, TIPO_EVENTO, PRECO, 'Premium Cobrança Pix no WhatsApp - mensalidade (válido até ' + dataBR(ate) + ')']); } catch (e) {}
+    // Caixa do admin: entra como lucro da plataforma (mesmo jeito da taxa do cardapio fechado)
+    try {
+      await pool.query('UPDATE platform_wallet SET balance = balance + $1, total_ganho = total_ganho + $1, updated_at=NOW() WHERE id=1', [PRECO]);
+      await pool.query('INSERT INTO platform_events (tipo, valor, descricao) VALUES ($1,$2,$3)', ['receita_' + TIPO_EVENTO, PRECO, 'Premium Cobrança Pix - mensalidade (' + (u.name || u.username) + ')']);
+    } catch (e) { console.error('[COBRANCA PIX] caixa admin:', e.message); }
     console.log('[COBRANCA PIX] Mensalidade cobrada da loja ' + u.username + ' (válido até ' + dataBR(ate) + ')');
     return ate;
   }
@@ -152,21 +159,29 @@ module.exports = function instalarCobrancaPix(ctx) {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  // Desativar: para de renovar. O que ja foi pago continua valendo se reativar dentro do periodo.
-  app.post('/cobranca-pix/desativar', async (req, res) => {
+  // Cobrar automatico ligado/desligado. Desligado: continua funcionando ate acabarem os dias pagos e para sozinho.
+  // Ligado com os dias ja vencidos: cobra a mensalidade na hora (precisa de saldo).
+  async function automatico(req, res, ligado) {
     try {
       await pronto; const u = await lojaDe(req, res); if (!u) return;
-      const r = await pool.query('UPDATE users SET cobpix_ativo=false WHERE id=$1 RETURNING id, username, credit, cobpix_ativo, cobpix_pago_ate, cobpix_nome, cobpix_tipo, cobpix_chave', [u.id]);
-      res.json(Object.assign({ ok: true }, estado(r.rows[0])));
+      if (ligado && (parseInt(u.cobpix_pago_ate, 10) || 0) <= Date.now()) {
+        if (!(u.cobpix_nome && u.cobpix_tipo && u.cobpix_chave)) return res.status(400).json({ error: 'Salve primeiro os dados da sua chave Pix.' });
+        const ate = await cobrarMensalidade(u);
+        if (!ate) return res.status(400).json({ error: 'Saldo insuficiente. Você precisa de ' + reais(PRECO) + ' de saldo disponível. Recarregue e tente de novo.' });
+      }
+      const r = await pool.query('UPDATE users SET cobpix_ativo=$2 WHERE id=$1 RETURNING id, username, credit, cobpix_ativo, cobpix_pago_ate, cobpix_nome, cobpix_tipo, cobpix_chave', [u.id, !!ligado]);
+      res.json(Object.assign({ ok: true, credit: parseFloat(r.rows[0].credit) || 0 }, estado(r.rows[0])));
     } catch (e) { res.status(500).json({ error: e.message }); }
-  });
+  }
+  app.post('/cobranca-pix/automatico', (req, res) => automatico(req, res, !!(req.body && req.body.ligado)));
+  app.post('/cobranca-pix/desativar', (req, res) => automatico(req, res, false));
 
   // Renovacao automatica: lojas com o recurso ligado e mensalidade vencida. Sem saldo -> fica suspenso
   // (nao envia cobrancas) e tenta de novo na proxima checagem, entao volta sozinho quando a loja recarregar.
   async function renovar() {
     try {
       await pronto;
-      const r = await pool.query("SELECT id, username, credit, cobpix_pago_ate FROM users WHERE role='loja' AND cobpix_ativo=true AND COALESCE(cobpix_pago_ate,0) <= $1", [Date.now()]);
+      const r = await pool.query("SELECT id, username, name, credit, cobpix_pago_ate FROM users WHERE role='loja' AND cobpix_ativo=true AND COALESCE(cobpix_pago_ate,0) <= $1", [Date.now()]);
       for (const u of r.rows) { try { await cobrarMensalidade(u); } catch (e1) { console.error('[COBRANCA PIX] renovar ' + u.username + ':', e1.message); } }
     } catch (e) { console.error('[COBRANCA PIX] renovar:', e.message); }
   }
