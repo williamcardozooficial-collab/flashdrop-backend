@@ -177,7 +177,8 @@ module.exports = function instalarCobrancaPix(ctx) {
   function montarMensagem(o, loja, valor) {
     const retirada = o.entrega_tipo === 'retirada';
     const itens = itensDoPedido(o.obs_coleta);
-    const end = [o.endereco_entrega, o.complemento_entrega, o.bairro_destino].filter(Boolean).join(', ');
+    const baseEnd = String(o.endereco_entrega || '');
+    const end = [baseEnd, o.complemento_entrega, (o.bairro_destino && baseEnd.toLowerCase().indexOf(String(o.bairro_destino).toLowerCase()) === -1) ? o.bairro_destino : null].filter(Boolean).join(', ');
     let m = '✅ *Confira seu pedido #' + o.id + '*' + (loja.name ? ' - ' + loja.name : '') + '\n\n';
     if (itens.length) m += '🛒 *Itens:*\n' + itens.map((i) => '• ' + i).join('\n') + '\n\n';
     m += retirada ? '🏪 *Retirada na loja*\n\n' : '📍 *Endereço de entrega:*\n' + (end || '-') + '\n\n';
@@ -187,7 +188,7 @@ module.exports = function instalarCobrancaPix(ctx) {
     if (tp === 'pix') m += '💳 *Pagamento online* (pelo link de pagamento do pedido)\n';
     else if (!(valor > 0)) m += '💰 Nada a pagar na entrega ✅\n';
     else if (tp === 'pix_direto') {
-      if (loja.cobpix_chave && loja.cobpix_nome) { m += '💸 *Pagamento no PIX: ' + reais(valor) + '*\nRecebedor: *' + loja.cobpix_nome + '*\nCopie o código da próxima mensagem e cole no app do banco, em *Pix Copia e Cola* (ou leia o QR Code). Confira o nome do recebedor antes de pagar e mande o comprovante aqui.\n'; pix = true; }
+      if (loja.cobpix_chave && loja.cobpix_nome) { m += '💸 *Pagamento no PIX: ' + reais(valor) + '*\nRecebedor: *' + loja.cobpix_nome + '*\nCopie o código da próxima mensagem e cole no app do banco, em *Pix Copia e Cola* (ou leia o QR Code). Confira o nome do recebedor antes de pagar.\n\n🧾📎 *IMPORTANTE: depois de pagar, ENVIE O COMPROVANTE AQUI nesta conversa!* 👇\n⚠️ Sem o comprovante a loja não consegue confirmar o seu pagamento.\n'; pix = true; }
       else m += '💸 *Pagamento no PIX: ' + reais(valor) + '*\nA loja vai te passar a chave Pix por aqui.\n';
     } else if (tp === 'dinheiro') m += '💵 *Pague ' + reais(valor) + ' em dinheiro* ' + onde + '.\n';
     else if (tp === 'cartao_aproximacao') m += '💳 *Pague ' + reais(valor) + ' no cartão por aproximação* ' + onde + '.\n';
