@@ -1,13 +1,14 @@
-// Recurso PREMIUM "Cobranca Pix no WhatsApp" (R$ 49,90/mes, descontado do saldo da loja).
-// Quando a loja aceita (em_preparo) um pedido do cardapio pago com "💸 PIX" (pix_direto),
-// o robo do WhatsApp DA LOJA manda pro cliente: valor, Pix copia e cola e o QR Code,
-// gerados com a chave Pix da propria loja (o dinheiro cai direto na conta dela).
-// Tudo automatico: sem saldo na renovacao o recurso fica suspenso e volta sozinho
-// na proxima checagem depois que a loja recarregar. Nada depende do admin.
-// O valor cobrado e o total salvo no pedido: produtos ja com desconto (valor_pedido) + tele cheia (valor_total).
+// Recurso PREMIUM "Confirmacao do pedido no WhatsApp" (R$ 0,50 por pedido confirmado, do saldo da loja;
+// 7 dias gratis na primeira vez que a loja liga). O robo do WhatsApp DA LOJA manda pro cliente os itens,
+// o endereco e quanto/como pagar. No "💸 PIX" (pix_direto) vai junto o Pix copia e cola + QR Code com a
+// chave da propria loja (o dinheiro cai direto na conta dela).
+// Quando envia: pedido do cardapio -> automatico quando a loja aceita (em_preparo); pedido criado pela loja ->
+// caixinha no "Novo pedido" (na hora) ou botao "Enviar confirmacao" no pedido. Nao vale p/ iFood nem rota.
+// Cada envio cobrado vira lucro no caixa do admin (platform_wallet/platform_events). Nada depende do admin.
 
-const PRECO = 49.90;
-const TIPO_EVENTO = 'premium_cobranca_pix';
+const PRECO_PEDIDO = 0.50;
+const DIAS_TESTE = 7;
+const TIPO_EVENTO = 'premium_confirmacao_whatsapp';
 const TIPOS_CHAVE = ['cpf', 'cnpj', 'celular', 'email', 'aleatoria'];
 
 // ---------- Pix copia e cola (BR Code estatico, padrao do Banco Central) ----------
@@ -72,59 +73,45 @@ function gerarPixCopiaCola({ chave, nome, cidade, valor, txid }) {
 module.exports = function instalarCobrancaPix(ctx) {
   const { app, pool, axios, tokenDe, saldoBloqueadoLoja, lojaBotUrl, lojaBotSecret } = ctx;
 
-  function maisUmMes(ms) { const d = new Date(ms); d.setMonth(d.getMonth() + 1); return d.getTime(); }
   function dataBR(ms) { return new Date(ms).toLocaleDateString('pt-BR', { timeZone: 'America/Sao_Paulo' }); }
   function reais(v) { return 'R$ ' + (Math.round(v * 100) / 100).toFixed(2).replace('.', ','); }
+  const r2 = (v) => Math.round((parseFloat(v) || 0) * 100) / 100;
 
   async function criarColunas() {
     const alt = [
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS cobpix_ativo BOOLEAN DEFAULT false",
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS cobpix_pago_ate BIGINT DEFAULT 0",
+      "ALTER TABLE users ADD COLUMN IF NOT EXISTS cobpix_teste_ate BIGINT",
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS cobpix_nome VARCHAR(60)",
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS cobpix_tipo VARCHAR(20)",
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS cobpix_chave TEXT",
-      "ALTER TABLE orders ADD COLUMN IF NOT EXISTS cobpix_enviada BOOLEAN DEFAULT false"
+      "ALTER TABLE orders ADD COLUMN IF NOT EXISTS cobpix_enviada BOOLEAN DEFAULT false",
+      "ALTER TABLE orders ADD COLUMN IF NOT EXISTS cobpix_valor DECIMAL"
     ];
-    for (const q of alt) { try { await pool.query(q); } catch (e) { console.error('[COBRANCA PIX] coluna:', e.message); } }
+    for (const q of alt) { try { await pool.query(q); } catch (e) { console.error('[CONFIRMACAO WPP] coluna:', e.message); } }
   }
   const pronto = criarColunas();
+  const COLS = 'id, username, name, address, credit, cobpix_ativo, cobpix_teste_ate, cobpix_nome, cobpix_tipo, cobpix_chave';
 
   function estado(u) {
     const agora = Date.now();
-    const pagoAte = parseInt(u.cobpix_pago_ate, 10) || 0;
-    const ativo = !!u.cobpix_ativo;
-    const valido = pagoAte > agora;
+    const teste = parseInt(u.cobpix_teste_ate, 10) || 0;
+    const emTeste = teste > agora;
     return {
-      preco: PRECO, ativo, automatico: ativo, valido, suspenso: ativo && !valido,
-      dias_restantes: valido ? Math.ceil((pagoAte - agora) / 86400000) : 0,
-      pago_ate: pagoAte || null, nome: u.cobpix_nome || '', tipo: u.cobpix_tipo || '', chave: u.cobpix_chave || '',
+      preco_pedido: PRECO_PEDIDO, dias_teste: DIAS_TESTE,
+      ativo: !!u.cobpix_ativo, em_teste: emTeste, teste_ate: teste || null,
+      dias_teste_restantes: emTeste ? Math.ceil((teste - agora) / 86400000) : 0,
+      teste_usado: !!teste,
+      nome: u.cobpix_nome || '', tipo: u.cobpix_tipo || '', chave: u.cobpix_chave || '',
       tem_dados: !!(u.cobpix_nome && u.cobpix_tipo && u.cobpix_chave)
     };
   }
   async function lojaDe(req, res) {
     const lj = tokenDe(req, 'loja');
     if (!lj) { res.status(401).json({ error: 'Faça login de novo na loja.' }); return null; }
-    const r = await pool.query("SELECT id, username, name, credit, cobpix_ativo, cobpix_pago_ate, cobpix_nome, cobpix_tipo, cobpix_chave FROM users WHERE id=$1 AND role='loja'", [lj.id]);
+    const r = await pool.query('SELECT ' + COLS + " FROM users WHERE id=$1 AND role='loja'", [lj.id]);
     if (!r.rows.length) { res.status(404).json({ error: 'Loja não encontrada.' }); return null; }
     return r.rows[0];
-  }
-
-  // Desconta a mensalidade do saldo disponivel (saldo - bloqueado). Devolve o novo pago_ate ou null se faltou saldo.
-  async function cobrarMensalidade(u) {
-    const bloqueado = await saldoBloqueadoLoja(u.username);
-    const r = await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2 AND COALESCE(credit,0) - $3 >= $1 RETURNING credit', [PRECO, u.id, bloqueado]);
-    if (!r.rows.length) return null;
-    const base = Math.max(Date.now(), parseInt(u.cobpix_pago_ate, 10) || 0);
-    const ate = maisUmMes(base);
-    await pool.query('UPDATE users SET cobpix_pago_ate=$1 WHERE id=$2', [ate, u.id]);
-    try { await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao) VALUES ($1,$2,$3,$4)', [u.id, TIPO_EVENTO, PRECO, 'Premium Cobrança Pix no WhatsApp - mensalidade (válido até ' + dataBR(ate) + ')']); } catch (e) {}
-    // Caixa do admin: entra como lucro da plataforma (mesmo jeito da taxa do cardapio fechado)
-    try {
-      await pool.query('UPDATE platform_wallet SET balance = balance + $1, total_ganho = total_ganho + $1, updated_at=NOW() WHERE id=1', [PRECO]);
-      await pool.query('INSERT INTO platform_events (tipo, valor, descricao) VALUES ($1,$2,$3)', ['receita_' + TIPO_EVENTO, PRECO, 'Premium Cobrança Pix - mensalidade (' + (u.name || u.username) + ')']);
-    } catch (e) { console.error('[COBRANCA PIX] caixa admin:', e.message); }
-    console.log('[COBRANCA PIX] Mensalidade cobrada da loja ' + u.username + ' (válido até ' + dataBR(ate) + ')');
-    return ate;
   }
 
   app.get('/cobranca-pix/minha', async (req, res) => {
@@ -132,61 +119,83 @@ module.exports = function instalarCobrancaPix(ctx) {
     catch (e) { res.status(500).json({ error: e.message }); }
   });
 
+  // Dados da chave Pix (so usados nos pedidos no "💸 PIX"). Chave vazia = apaga.
   app.put('/cobranca-pix/dados', async (req, res) => {
     try {
       await pronto; const u = await lojaDe(req, res); if (!u) return;
       const b = req.body || {};
       const nome = String(b.nome || '').trim().slice(0, 60);
       const tipo = String(b.tipo || '').trim();
-      if (!nome) return res.status(400).json({ error: 'Preencha o nome de quem recebe o Pix (igual aparece no banco).' });
-      if (TIPOS_CHAVE.indexOf(tipo) === -1) return res.status(400).json({ error: 'Escolha o tipo da chave Pix.' });
-      let chave; try { chave = normalizarChave(tipo, b.chave); } catch (eCh) { return res.status(400).json({ error: eCh.message }); }
-      const r = await pool.query('UPDATE users SET cobpix_nome=$1, cobpix_tipo=$2, cobpix_chave=$3 WHERE id=$4 RETURNING id, username, credit, cobpix_ativo, cobpix_pago_ate, cobpix_nome, cobpix_tipo, cobpix_chave', [nome, tipo, chave, u.id]);
+      let chave = null;
+      if (String(b.chave || '').trim()) {
+        if (!nome) return res.status(400).json({ error: 'Preencha o nome de quem recebe o Pix (igual aparece no banco).' });
+        if (TIPOS_CHAVE.indexOf(tipo) === -1) return res.status(400).json({ error: 'Escolha o tipo da chave Pix.' });
+        try { chave = normalizarChave(tipo, b.chave); } catch (eCh) { return res.status(400).json({ error: eCh.message }); }
+      }
+      const r = await pool.query('UPDATE users SET cobpix_nome=$1, cobpix_tipo=$2, cobpix_chave=$3 WHERE id=$4 RETURNING ' + COLS, [chave ? nome : null, chave ? tipo : null, chave, u.id]);
       res.json(Object.assign({ ok: true }, estado(r.rows[0])));
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  app.post('/cobranca-pix/ativar', async (req, res) => {
+  // Liga/desliga. Na primeira vez que liga ganha os dias de teste gratis.
+  async function ligar(req, res, ligado) {
     try {
       await pronto; const u = await lojaDe(req, res); if (!u) return;
-      if (!(u.cobpix_nome && u.cobpix_tipo && u.cobpix_chave)) return res.status(400).json({ error: 'Salve primeiro os dados da sua chave Pix.' });
-      if ((parseInt(u.cobpix_pago_ate, 10) || 0) <= Date.now()) {
-        const ate = await cobrarMensalidade(u);
-        if (!ate) return res.status(400).json({ error: 'Saldo insuficiente. Você precisa de ' + reais(PRECO) + ' de saldo disponível para ativar. Recarregue e tente de novo.' });
-      }
-      const r = await pool.query('UPDATE users SET cobpix_ativo=true WHERE id=$1 RETURNING id, username, credit, cobpix_ativo, cobpix_pago_ate, cobpix_nome, cobpix_tipo, cobpix_chave', [u.id]);
-      res.json(Object.assign({ ok: true, credit: parseFloat(r.rows[0].credit) || 0 }, estado(r.rows[0])));
-    } catch (e) { res.status(500).json({ error: e.message }); }
-  });
-
-  // Cobrar automatico ligado/desligado. Desligado: continua funcionando ate acabarem os dias pagos e para sozinho.
-  // Ligado com os dias ja vencidos: cobra a mensalidade na hora (precisa de saldo).
-  async function automatico(req, res, ligado) {
-    try {
-      await pronto; const u = await lojaDe(req, res); if (!u) return;
-      if (ligado && (parseInt(u.cobpix_pago_ate, 10) || 0) <= Date.now()) {
-        if (!(u.cobpix_nome && u.cobpix_tipo && u.cobpix_chave)) return res.status(400).json({ error: 'Salve primeiro os dados da sua chave Pix.' });
-        const ate = await cobrarMensalidade(u);
-        if (!ate) return res.status(400).json({ error: 'Saldo insuficiente. Você precisa de ' + reais(PRECO) + ' de saldo disponível. Recarregue e tente de novo.' });
-      }
-      const r = await pool.query('UPDATE users SET cobpix_ativo=$2 WHERE id=$1 RETURNING id, username, credit, cobpix_ativo, cobpix_pago_ate, cobpix_nome, cobpix_tipo, cobpix_chave', [u.id, !!ligado]);
-      res.json(Object.assign({ ok: true, credit: parseFloat(r.rows[0].credit) || 0 }, estado(r.rows[0])));
+      const r = await pool.query('UPDATE users SET cobpix_ativo=$2, cobpix_teste_ate=CASE WHEN $2 AND cobpix_teste_ate IS NULL THEN $3::bigint ELSE cobpix_teste_ate END WHERE id=$1 RETURNING ' + COLS, [u.id, !!ligado, Date.now() + DIAS_TESTE * 86400000]);
+      res.json(Object.assign({ ok: true }, estado(r.rows[0])));
     } catch (e) { res.status(500).json({ error: e.message }); }
   }
-  app.post('/cobranca-pix/automatico', (req, res) => automatico(req, res, !!(req.body && req.body.ligado)));
-  app.post('/cobranca-pix/desativar', (req, res) => automatico(req, res, false));
+  app.post('/cobranca-pix/automatico', (req, res) => ligar(req, res, !!(req.body && req.body.ligado)));
+  app.post('/cobranca-pix/ativar', (req, res) => ligar(req, res, true));
+  app.post('/cobranca-pix/desativar', (req, res) => ligar(req, res, false));
 
-  // Renovacao automatica: lojas com o recurso ligado e mensalidade vencida. Sem saldo -> fica suspenso
-  // (nao envia cobrancas) e tenta de novo na proxima checagem, entao volta sozinho quando a loja recarregar.
-  async function renovar() {
-    try {
-      await pronto;
-      const r = await pool.query("SELECT id, username, name, credit, cobpix_pago_ate FROM users WHERE role='loja' AND cobpix_ativo=true AND COALESCE(cobpix_pago_ate,0) <= $1", [Date.now()]);
-      for (const u of r.rows) { try { await cobrarMensalidade(u); } catch (e1) { console.error('[COBRANCA PIX] renovar ' + u.username + ':', e1.message); } }
-    } catch (e) { console.error('[COBRANCA PIX] renovar:', e.message); }
+  // ---------- mensagem ----------
+  function itensDoPedido(obs) {
+    const raw = String(obs || '').replace(/^Itens:\s*/, '');
+    if (!raw.trim()) return [];
+    const lista = []; let cur = '', prof = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const ch = raw[i];
+      if (ch === '[') prof++; else if (ch === ']') prof--;
+      if (prof === 0 && ch === '|' && raw[i - 1] === ' ' && raw[i + 1] === ' ') { lista.push(cur.trim()); cur = ''; i++; continue; }
+      cur += ch;
+    }
+    if (cur.trim()) lista.push(cur.trim());
+    return lista.map((it) => {
+      const promo = it.match(/^🎉\s*PROMO[ÇC][ÃA]O:\s*(.+?)\s*-\s*Desconto R\$\s*([\d.,]+)/i);
+      if (promo) return '🎉 Promoção ' + promo[1] + ': -' + reais(parseFloat(promo[2].replace(',', '.')));
+      return it;
+    }).map((it) => it.replace(/\(R\$\s*([\d.]+)\)\s*$/, (m, v) => '- ' + reais(parseFloat(v))).replace(/\s*\[([^\[\]]+)\]/, (m, c) => ' (' + c.split('|').map((x) => x.replace(/^[^:]+:/, '').replace(/\(\+R\$[\d.]+\)/, '').trim()).filter(Boolean).join(', ') + ')'));
   }
-  setTimeout(renovar, 90 * 1000);
-  setInterval(renovar, 10 * 60 * 1000);
+  function valorPadrao(o) {
+    if (o.cobpix_valor !== null && o.cobpix_valor !== undefined && o.cobpix_valor !== '') return r2(o.cobpix_valor);
+    if (o.plataforma === 'cardapio') return r2((parseFloat(o.valor_pedido) || 0) + (parseFloat(o.valor_total) || 0));
+    let soma = 0; (String(o.obs_coleta || '').match(/\(R\$([\d.]+)\)/g) || []).forEach((p) => { soma += parseFloat(p.replace('(R$', '').replace(')', '')) || 0; });
+    if (!soma) soma = parseFloat(o.valor_pedido) || 0;
+    return r2(soma + (parseFloat(o.valor_total) || 0));
+  }
+  function montarMensagem(o, loja, valor) {
+    const retirada = o.entrega_tipo === 'retirada';
+    const itens = itensDoPedido(o.obs_coleta);
+    const end = [o.endereco_entrega, o.complemento_entrega, o.bairro_destino].filter(Boolean).join(', ');
+    let m = '✅ *Confira seu pedido #' + o.id + '*' + (loja.name ? ' - ' + loja.name : '') + '\n\n';
+    if (itens.length) m += '🛒 *Itens:*\n' + itens.map((i) => '• ' + i).join('\n') + '\n\n';
+    m += retirada ? '🏪 *Retirada na loja*\n\n' : '📍 *Endereço de entrega:*\n' + (end || '-') + '\n\n';
+    const tp = o.tipo_pagamento;
+    const onde = retirada ? 'na retirada' : 'ao motoboy na entrega';
+    let pix = false;
+    if (tp === 'pix') m += '💳 *Pagamento online já confirmado* ✅\n';
+    else if (!(valor > 0)) m += '💰 Nada a pagar na entrega ✅\n';
+    else if (tp === 'pix_direto') {
+      if (loja.cobpix_chave && loja.cobpix_nome) { m += '💸 *Pagamento no PIX: ' + reais(valor) + '*\nRecebedor: *' + loja.cobpix_nome + '*\nCopie o código da próxima mensagem e cole no app do banco, em *Pix Copia e Cola* (ou leia o QR Code). Confira o nome do recebedor antes de pagar e mande o comprovante aqui.\n'; pix = true; }
+      else m += '💸 *Pagamento no PIX: ' + reais(valor) + '*\nA loja vai te passar a chave Pix por aqui.\n';
+    } else if (tp === 'dinheiro') m += '💵 *Pague ' + reais(valor) + ' em dinheiro* ' + onde + '.\n';
+    else if (tp === 'cartao_aproximacao') m += '💳 *Pague ' + reais(valor) + ' no cartão por aproximação* ' + onde + '.\n';
+    else if (tp === 'maquina' || tp === 'cartao_credito' || tp === 'cartao_debito') m += '💳 *Pague ' + reais(valor) + ' no cartão (maquininha)* ' + onde + '.\n';
+    else m += '💰 *Valor a pagar: ' + reais(valor) + '*\n';
+    m += '\nSe algo estiver errado, responda aqui. 😉';
+    return { texto: m, pix };
+  }
 
   function enviarBot(lojaUser, phone, message, qr) {
     const corpo = { lojaId: String(lojaUser), phone, message };
@@ -194,41 +203,85 @@ module.exports = function instalarCobrancaPix(ctx) {
     return axios.post(lojaBotUrl + '/api/send-message', corpo, { headers: { 'x-bot-secret': lojaBotSecret }, timeout: 90000 });
   }
 
-  // Chamado quando a loja coloca o pedido em preparo (primeira vez). So pedido do cardapio pago com "💸 PIX".
-  async function aoPreparar(order) {
-    try {
-      if (!order || order.tipo_pagamento !== 'pix_direto' || order.plataforma !== 'cardapio' || !order.telefone_cliente || order.so_cardapio) return;
-      await pronto;
-      const lr = await pool.query("SELECT id, username, address, cobpix_ativo, cobpix_pago_ate, cobpix_nome, cobpix_tipo, cobpix_chave FROM users WHERE username=$1 AND role='loja'", [order.loja_user]);
-      if (!lr.rows.length) return;
-      const loja = lr.rows[0];
-      const st = estado(loja);
-      if (!st.valido || !st.tem_dados) return;
-      const valor = Math.round(((parseFloat(order.valor_pedido) || 0) + (parseFloat(order.valor_total) || 0)) * 100) / 100;
-      if (!(valor > 0)) return;
-      // Trava: so uma cobranca por pedido, mesmo se o PUT chegar repetido
-      const trava = await pool.query('UPDATE orders SET cobpix_enviada=true WHERE id=$1 AND cobpix_enviada IS NOT TRUE RETURNING id', [order.id]);
-      if (!trava.rows.length) return;
-      let cidade = 'CAXIAS DO SUL'; try { const a = JSON.parse(loja.address || '{}'); if (a && a.cidade) cidade = a.cidade; } catch (eA) {}
-      const codigo = gerarPixCopiaCola({ chave: loja.cobpix_chave, nome: loja.cobpix_nome, cidade, valor, txid: 'FD' + order.id });
-      const msg = '💸 *Pagamento do pedido #' + order.id + '*\n\n' +
-        'Valor: *' + reais(valor) + '*\n' +
-        'Recebedor: *' + loja.cobpix_nome + '*\n\n' +
-        'Copie o código da próxima mensagem e cole no app do seu banco, em *Pix Copia e Cola*. Ou, se preferir, leia o QR Code.\n\n' +
-        '✅ Confira se o nome do recebedor é o mesmo antes de pagar.\n' +
-        '📎 Depois de pagar, mande o comprovante aqui. Obrigado!';
-      // Espera a mensagem "Pedido confirmado" sair primeiro e manda em ordem
-      await new Promise((r) => setTimeout(r, 4000));
-      await enviarBot(order.loja_user, order.telefone_cliente, msg);
-      await enviarBot(order.loja_user, order.telefone_cliente, codigo);
-      await enviarBot(order.loja_user, order.telefone_cliente, 'QR Code do Pix - ' + reais(valor), codigo).catch((eQr) => console.error('[COBRANCA PIX] QR pedido #' + order.id + ':', eQr.message));
-      console.log('[COBRANCA PIX] Cobrança enviada ao cliente do pedido #' + order.id + ' (' + reais(valor) + ')');
-    } catch (e) {
-      console.error('[COBRANCA PIX] pedido #' + (order && order.id) + ':', (e.response && e.response.data && e.response.data.error) || e.message);
+  // Envia a confirmacao de um pedido. Devolve { ok } ou lanca erro com mensagem pra loja.
+  async function enviarConfirmacao(order, opcoes) {
+    await pronto;
+    const op = opcoes || {};
+    if (!order) throw new Error('Pedido não encontrado.');
+    if (order.tipo_pagamento === 'ifood' || order.rota_id || order.so_cardapio) throw new Error('A confirmação não vale para pedido do iFood ou da rota.');
+    if (!order.telefone_cliente) throw new Error('Este pedido não tem o WhatsApp do cliente.');
+    if (['cancelado', 'entregue', 'retornado'].indexOf(order.status) !== -1) throw new Error('Este pedido já foi finalizado.');
+    const lr = await pool.query('SELECT ' + COLS + " FROM users WHERE username=$1 AND role='loja'", [order.loja_user]);
+    if (!lr.rows.length) throw new Error('Loja não encontrada.');
+    const loja = lr.rows[0];
+    const st = estado(loja);
+    if (!st.ativo) throw new Error('Ligue a Confirmação no WhatsApp na tela do robô.');
+    let valor = op.valor !== undefined && op.valor !== null && op.valor !== '' ? r2(op.valor) : valorPadrao(order);
+    if (valor < 0) valor = 0;
+    // Sem saldo nao envia (fora do teste gratis)
+    if (!st.em_teste) {
+      const bloq = await saldoBloqueadoLoja(loja.username);
+      if ((parseFloat(loja.credit) || 0) - bloq < PRECO_PEDIDO) throw new Error('Saldo insuficiente para enviar a confirmação (' + reais(PRECO_PEDIDO) + '). Recarregue seu saldo.');
     }
+    // Trava: uma confirmacao por pedido
+    const trava = await pool.query('UPDATE orders SET cobpix_enviada=true, cobpix_valor=$2 WHERE id=$1 AND cobpix_enviada IS NOT TRUE RETURNING id', [order.id, valor]);
+    if (!trava.rows.length) throw new Error('A confirmação deste pedido já foi enviada.');
+    const msg = montarMensagem(order, loja, valor);
+    try {
+      if (op.espera) await new Promise((r) => setTimeout(r, op.espera));
+      await enviarBot(order.loja_user, order.telefone_cliente, msg.texto);
+    } catch (eEnv) {
+      await pool.query('UPDATE orders SET cobpix_enviada=false WHERE id=$1', [order.id]).catch(() => {});
+      const det = (eEnv.response && eEnv.response.data && eEnv.response.data.error) || eEnv.message;
+      throw new Error('Não consegui enviar pelo WhatsApp da loja (' + det + '). Confira se o WhatsApp Bot está conectado.');
+    }
+    // Cobra R$ 0,50 (fora do teste) e lanca como lucro no caixa do admin
+    if (!st.em_teste) {
+      try {
+        await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2', [PRECO_PEDIDO, loja.id]);
+        await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao) VALUES ($1,$2,$3,$4)', [loja.id, TIPO_EVENTO, PRECO_PEDIDO, 'Confirmação no WhatsApp - Pedido #' + order.id]);
+        await pool.query('UPDATE platform_wallet SET balance = balance + $1, total_ganho = total_ganho + $1, updated_at=NOW() WHERE id=1', [PRECO_PEDIDO]);
+        await pool.query('INSERT INTO platform_events (tipo, valor, descricao, order_id) VALUES ($1,$2,$3,$4)', ['receita_' + TIPO_EVENTO, PRECO_PEDIDO, 'Confirmação WhatsApp - Pedido #' + order.id + ' (' + (loja.name || loja.username) + ')', order.id]);
+      } catch (eCob) { console.error('[CONFIRMACAO WPP] cobrança pedido #' + order.id + ':', eCob.message); }
+    }
+    if (msg.pix) {
+      try {
+        let cidade = 'CAXIAS DO SUL'; try { const a = JSON.parse(loja.address || '{}'); if (a && a.cidade) cidade = a.cidade; } catch (eA) {}
+        const codigo = gerarPixCopiaCola({ chave: loja.cobpix_chave, nome: loja.cobpix_nome, cidade, valor, txid: 'FD' + order.id });
+        await enviarBot(order.loja_user, order.telefone_cliente, codigo);
+        await enviarBot(order.loja_user, order.telefone_cliente, 'QR Code do Pix - ' + reais(valor), codigo).catch((eQr) => console.error('[CONFIRMACAO WPP] QR pedido #' + order.id + ':', eQr.message));
+      } catch (ePix) { console.error('[CONFIRMACAO WPP] Pix pedido #' + order.id + ':', ePix.message); }
+    }
+    console.log('[CONFIRMACAO WPP] Pedido #' + order.id + ' confirmado no WhatsApp (' + reais(valor) + (st.em_teste ? ', teste grátis' : ', cobrado ' + reais(PRECO_PEDIDO)) + ')');
+    return { ok: true, valor, cobrado: st.em_teste ? 0 : PRECO_PEDIDO };
   }
 
-  return { aoPreparar, renovar, gerarPixCopiaCola, normalizarChave, PRECO };
+  // Loja manda (ou o "Novo pedido" com a caixinha marcada manda) a confirmacao de um pedido dela
+  app.post('/cobranca-pix/enviar/:id', async (req, res) => {
+    try {
+      await pronto;
+      const lj = tokenDe(req, 'loja'); if (!lj) return res.status(401).json({ error: 'Faça login de novo na loja.' });
+      const ur = await pool.query("SELECT username FROM users WHERE id=$1 AND role='loja'", [lj.id]);
+      const or = await pool.query('SELECT * FROM orders WHERE id=$1', [parseInt(req.params.id, 10) || 0]);
+      if (!ur.rows.length || !or.rows.length || or.rows[0].loja_user !== ur.rows[0].username) return res.status(404).json({ error: 'Pedido não encontrado.' });
+      const b = req.body || {};
+      const valor = b.valor !== undefined && b.valor !== null && String(b.valor).trim() !== '' ? parseFloat(String(b.valor).replace(',', '.')) : undefined;
+      if (valor !== undefined && (isNaN(valor) || valor < 0 || valor > 100000)) return res.status(400).json({ error: 'Valor a cobrar inválido.' });
+      res.json(await enviarConfirmacao(or.rows[0], { valor }));
+    } catch (e) { res.status(400).json({ error: e.message }); }
+  });
+
+  // Pedido do cardapio: automatico quando a loja aceita (em preparo)
+  async function aoPreparar(order) {
+    try {
+      if (!order || order.plataforma !== 'cardapio' || !order.telefone_cliente || order.so_cardapio || order.rota_id || order.tipo_pagamento === 'ifood') return;
+      const lr = await pool.query("SELECT cobpix_ativo FROM users WHERE username=$1 AND role='loja'", [order.loja_user]);
+      if (!lr.rows.length || !lr.rows[0].cobpix_ativo) return;
+      await enviarConfirmacao(order, { espera: 4000 });
+    } catch (e) { console.error('[CONFIRMACAO WPP] pedido #' + (order && order.id) + ':', e.message); }
+  }
+
+  return { aoPreparar, enviarConfirmacao, montarMensagem, gerarPixCopiaCola, normalizarChave };
 };
 module.exports.gerarPixCopiaCola = gerarPixCopiaCola;
 module.exports.normalizarChave = normalizarChave;
