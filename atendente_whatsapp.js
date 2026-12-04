@@ -360,7 +360,8 @@ module.exports = function instalarAtendente(ctx) {
   // Todos os adicionais numa mensagem so: cada grupo com uma letra (A, B, C...) e cada opcao A1, A2, B1...
   const LETRAS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
   function msgAdic(p, gs) {
-    let txt = '*' + nomeProd(p).toUpperCase() + '* – ' + reais(p.preco) + '\n';
+    let txt = '*' + nomeProd(p).toUpperCase() + '*' + (precoProd(p) ? ' – ' + precoProd(p) : '') + '\n'; // preco 0 (o tamanho define): "a partir de"
+
     gs.forEach((g, gi) => { const L = LETRAS[gi]; txt += '\n*' + L + ') ' + String(g.nome).toUpperCase() + '* (' + regraGrupo(g) + ')\n' + g.opcoes.map((o, oi) => '*' + L + (oi + 1) + '* – ' + o.nome + (parseFloat(o.preco) > 0 ? ' +' + reais(o.preco) : '')).join('\n') + '\n'; });
     // exemplo montado com as opcoes de verdade: uma do 1o grupo (ou do obrigatorio) e, se der, 2x de outro grupo
     const ex = []; const exNomes = [];
