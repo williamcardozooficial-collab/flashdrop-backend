@@ -2,16 +2,16 @@
 // ===== PREMIUM: MENSAGENS PARA OS CLIENTES CADASTRADOS DA LOJA (R$ 0,20 por mensagem enviada) =====
 // Tipos: "ausente" (cliente que ja pediu e esta ha X dias sem pedir), "nunca" (cadastrado ha X dias e nunca pediu)
 // e "promo" (a loja escreve e manda/agenda para os clientes marcados - por padrao todos).
-// Texto do sistema ou da loja, com {nome} {dias} {loja} {cardapio}. Sempre termina com "Nao quer mais receber? E so avisar a loja".
+// Texto do sistema ou da loja, com {nome} {dias} {loja} {cardapio}. Sempre termina com "Nao quer mais receber? Responda SAIR".
 // Envio pelo robo do WhatsApp da loja, uma por vez com intervalo aleatorio de 1 a 30s (sem padrao), sem limite por dia, so a partir do horario
 // escolhido e so com a loja online (senao a mensagem espera, sem cobrar). Cada envio: R$ 0,20 do saldo -> lucro no caixa.
-// Mensagem que nao sai em 48h expira sem cobrar. Cliente que pede pra parar: a LOJA marca "Nao enviar" no cadastro (o robo nao le respostas).
+// Mensagem que nao sai em 48h expira sem cobrar. Cliente que responde SAIR: o robo da loja marca "Nao enviar" (POST /msg-clientes/sair); a loja tambem pode marcar no cadastro.
 const PRECO_MSG = 0.20;
 const TIPO_EVENTO = 'premium_mensagem_cliente';
 const INTERVALO_MIN_MS = 1000, INTERVALO_MAX_MS = 30 * 1000;
 const intervaloAleatorio = () => INTERVALO_MIN_MS + Math.floor(Math.random() * (INTERVALO_MAX_MS - INTERVALO_MIN_MS + 1));
 const EXPIRA_MS = 48 * 3600 * 1000;
-const RODAPE = '\n\n_Não quer mais receber essas mensagens? É só avisar a loja por aqui._';
+const RODAPE = '\n\n_Não quer mais receber essas mensagens? Responda *SAIR*._';
 const LINK_CARDAPIO = 'https://flashdrop-frontend-six.vercel.app/cardapio/';
 const TEXTO_SISTEMA = {
   ausente: 'Oi {nome}! 😊 Faz {dias} dias que você não pede na {loja}... Estamos com saudade! 🥺\nBateu a fome? Faça seu pedido aqui: {cardapio}',
@@ -136,6 +136,28 @@ module.exports = function instalarMensagensClientes(ctx) {
       await pronto; const u = await lojaDe(req, res); if (!u) return;
       const r = await pool.query("UPDATE msgcli_fila SET status='cancelado' WHERE loja_id=$1 AND status='pendente' AND ($2::text IS NULL OR tipo=$2) RETURNING id", [u.id, req.body && req.body.tipo ? String(req.body.tipo) : null]);
       res.json(Object.assign({ ok: true, canceladas: r.rows.length }, await resumo(u.id)));
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // O robo do WhatsApp da loja leu "SAIR" de um cliente: marca "nao enviar" e tira da fila (so o robo chama, com o segredo)
+  const telBR = (t) => { let d = soDig(t); if ((d.length === 12 || d.length === 13) && d.startsWith('55')) d = d.slice(2); if (d.length === 10 && /[6-9]/.test(d[2])) d = d.slice(0, 2) + '9' + d.slice(2); return d; };
+  app.post('/msg-clientes/sair', async (req, res) => {
+    try {
+      await pronto;
+      if ((req.headers['x-bot-secret'] || '') !== lojaBotSecret) return res.status(403).json({ error: 'Sem permissão.' });
+      const b = req.body || {}; const tel = telBR(b.phone);
+      if (tel.length < 10) return res.json({ marcados: 0 });
+      const lr = await pool.query("SELECT id FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(b.lojaId || '')]);
+      if (!lr.rows.length) return res.json({ marcados: 0 });
+      const lojaId = lr.rows[0].id;
+      const cs = (await pool.query("SELECT id, celular FROM clientes_loja WHERE loja_id=$1 AND right(regexp_replace(celular,'\\D','','g'),8)=$2", [lojaId, tel.slice(-8)])).rows.filter((c) => telBR(c.celular) === tel);
+      const ids = cs.map((c) => c.id);
+      if (ids.length) {
+        await pool.query('UPDATE clientes_loja SET msgcli_sair=true WHERE id = ANY($1::int[])', [ids]);
+        await pool.query("UPDATE msgcli_fila SET status='cancelado' WHERE loja_id=$1 AND status='pendente' AND cliente_id = ANY($2::int[])", [lojaId, ids]).catch(() => {});
+      }
+      console.log('[MSG CLIENTES] SAIR de ' + tel + ' na loja ' + lojaId + ': ' + ids.length + ' cadastro(s) marcado(s)');
+      res.json({ marcados: ids.length });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
