@@ -18,6 +18,7 @@ let _rota = null;
 // Cardapio com a Flash Drop fechada (cardapio_fechado.js): so age em pedidos so_cardapio ou com a chave do admin ligada.
 let _cf = null;
 let _cobpix = null; // Premium Cobranca Pix no WhatsApp (cobranca_pix.js)
+let _msgcli = null; // Premium mensagens pros clientes da loja (mensagens_clientes.js)
 
 // Registra um evento de aceite/cancelamento/timeout de motoboy num pedido, para
 // manter o historico completo mesmo quando motoboy_id/motoboy_name do pedido
@@ -5291,6 +5292,7 @@ async function _avisoClienteRotaColetado(order) {
 _rota = require('./rota_ifood')({ app, pool, axios, bot, PORT, ADMIN_ID, sanitize, txtPuro: _txtPuro, tokenDe: _tokenDe, adminDe: _adminDe, motivoDisponivel: _motivoDisponivel, premiacaoRota: (id) => _premiacaoRota(id), aplicarPenalidadeMotoboy, descPenalidade: _descPenalidade, registrarEvento: registrarEventoMotoboyPedido, bairroColeta: _bairroColeta, msgDisponivelSecundario: _msgDisponivelSecundario, sendPushToOnlineMotoboys, bloqueioFuncionamento: _bloqueioFuncionamento, msgPreparoSecundario: _msgPreparoSecundario, preparoNoGrupo2: _PREPARO_NO_GRUPO2, linhasKmGanho: _linhasKmGanho, grupo2Permitido: _grupo2Permitido, avisoClienteRotaPreparo: _avisoClienteRotaPreparo, avisoClienteRotaColetado: _avisoClienteRotaColetado });
 _cf = require('./cardapio_fechado')({ app, pool, axios, sanitize, tokenDe: _tokenDe, adminDe: _adminDe, estadoFuncionamento, configFuncionamento: _configFuncionamento, requisicaoDoAdmin: _requisicaoDoAdmin, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA, confirmarWhatsapp: (o, op) => (_cobpix ? _cobpix.enviarConfirmacao(o, op) : Promise.reject(new Error('Confirmação indisponível.'))) });
 _cobpix = require('./cobranca_pix')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
+_msgcli = require('./mensagens_clientes')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 // Testes automatizados (so com FD_TEST=1): acesso aos jobs para simular o tempo
 if (process.env.FD_TEST === '1') global.__fdTest = { autoOffline: checkMotoboyAutoOffline, offlineDiario: checkOfflineDiarioMotoboys, msgDisponivelSecundario: _msgDisponivelSecundario, msgPreparoSecundario: _msgPreparoSecundario, checkLateArrivals, checkAndLaunchOrders, histDisponivel: _histDisponivel, premiacaoRota: _premiacaoRota, rota: () => _rota };
 app.listen(PORT, () => console.log(`FlashDrop backend porta ${PORT}`));
