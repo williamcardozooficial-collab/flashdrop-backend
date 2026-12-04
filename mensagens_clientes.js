@@ -147,6 +147,8 @@ module.exports = function instalarMensagensClientes(ctx) {
       if ((req.headers['x-bot-secret'] || '') !== lojaBotSecret) return res.status(403).json({ error: 'Sem permissão.' });
       const b = req.body || {}; const tel = telBR(b.phone);
       if (tel.length < 10) return res.json({ marcados: 0 });
+      // No meio de um pedido com o atendente do WhatsApp, SAIR = cancelar o pedido (nao mexe nas mensagens automaticas)
+      if (app.locals && app.locals.atendCancelar) { const resp = await app.locals.atendCancelar(b.lojaId, b.phone).catch(() => null); if (resp) return res.json({ marcados: 0, resposta: resp }); }
       const lr = await pool.query("SELECT id FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(b.lojaId || '')]);
       if (!lr.rows.length) return res.json({ marcados: 0 });
       const lojaId = lr.rows[0].id;

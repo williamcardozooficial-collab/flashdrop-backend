@@ -406,6 +406,20 @@ module.exports = function instalarAtendente(ctx) {
   };
 
   // ---------- maquina de conversa ----------
+  const TXT_CANCELADO = '❌ Pedido cancelado. Quando quiser pedir, é só mandar um *oi* 😉';
+  // SAIR no meio de um pedido (o robo do WhatsApp pergunta antes de tratar como "parar as mensagens automaticas")
+  async function cancelarSeEmPedido(lojaRef, phone) {
+    const tel = telBR(phone); if (tel.length < 8) return null;
+    const lr = await pool.query("SELECT id FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
+    if (!lr.rows.length) return null;
+    const s = (await pool.query('SELECT * FROM atend_sessao WHERE loja_id=$1 AND telefone=$2', [lr.rows[0].id, tel])).rows[0];
+    if (!s) return null;
+    const est = s.estado || {}; const agora = Date.now();
+    if ((parseInt(s.pausado_ate, 10) || 0) > agora || (parseInt(s.atualizado_em, 10) || 0) < agora - EXPIRA_MS || ['novo', 'menu', 'fim', undefined].indexOf(est.etapa) !== -1) return null;
+    await pool.query('UPDATE atend_sessao SET estado=$3, atualizado_em=$4 WHERE loja_id=$1 AND telefone=$2', [lr.rows[0].id, tel, JSON.stringify({ etapa: 'fim', nome: est.nome || null }), agora]);
+    return TXT_CANCELADO;
+  }
+  app.locals.atendCancelar = cancelarSeEmPedido;
   async function processar(b) {
     const tel = telBR(b.phone); if (tel.length < 8) return [];
     const loja = await dadosLoja(b.lojaId); if (!loja || !loja.atend_ativo || !loja.loja_online) return [];
@@ -420,6 +434,10 @@ module.exports = function instalarAtendente(ctx) {
     const st = estadoLoja(loja);
     const saida = []; let pausar = null;
     const msg = { tipo: b.tipo || 'chat', texto: String(b.texto || '').trim(), lat: parseFloat(b.lat), lng: parseFloat(b.lng), nomeContato: b.nomeContato || '' };
+    const ETAPAS_FORA = ['novo', 'menu', 'fim'];
+    if (/^\s*\*?\s*(cancelar|cancela|sair)\s*\*?\s*[.!]*\s*$/i.test(msg.texto) && ETAPAS_FORA.indexOf(est.etapa) === -1) {
+      saida.push({ texto: TXT_CANCELADO }); est = { etapa: 'fim', nome: est.nome || null };
+    } else
     try { await passo(loja, tel, est, msg, saida, (m) => { pausar = m; }); }
     catch (e) { console.error('[ATENDENTE] passo:', e.message); saida.length = 0; saida.push({ texto: 'Ops, tive um probleminha aqui 😕 Vou chamar um atendente da loja pra te ajudar.' }); pausar = 'erro'; }
     if (est.chamarAtendente) { delete est.chamarAtendente; if (!pausar) pausar = 'atendente'; }
