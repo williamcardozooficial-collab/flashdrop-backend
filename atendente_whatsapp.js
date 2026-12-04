@@ -328,6 +328,58 @@ module.exports = function instalarAtendente(ctx) {
     const regra = g.obrigatorio ? (max === 1 ? 'Escolha 1 (obrigatório)' : 'Obrigatório' + (max > 1 ? ', escolha até ' + max : ', escolha quantas quiser')) : (max === 1 ? 'Opcional, escolha 1' : 'Opcional' + (max > 1 ? ', escolha até ' + max : ', escolha quantas quiser'));
     return '*' + nomeProd(p) + '*\n' + g.nome + ' – ' + regra + (max !== 1 ? ' (ex: 1 e 3)' : '') + '\n\n' + g.opcoes.map((o, i) => n(i + 1) + o.nome + (parseFloat(o.preco) > 0 ? ' (+' + reais(o.preco) + ')' : '')).join('\n') + (g.obrigatorio ? '' : '\n' + n(0) + 'Nenhum, continuar');
   }
+  // Todos os adicionais numa mensagem so, numerados em sequencia (1, 2, 3... atravessando os grupos)
+  function regraGrupo(g) { const max = parseInt(g.qtd, 10) || 0; return g.obrigatorio ? (max === 1 ? 'obrigatório, escolha 1' : 'obrigatório' + (max > 1 ? ', até ' + max : '')) : (max === 1 ? 'opcional, até 1' : 'opcional' + (max > 1 ? ', até ' + max : '')); }
+  function mapaAdic(gs) { const m = []; gs.forEach((g, gi) => g.opcoes.forEach((o, oi) => m.push({ gi, oi, o }))); return m; }
+  function msgAdic(p, gs) {
+    const m = mapaAdic(gs); let k = 0;
+    let txt = '*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n';
+    gs.forEach((g) => { txt += '\n*' + g.nome + '* (' + regraGrupo(g) + ')\n' + g.opcoes.map((o) => { k++; return n(k) + o.nome + (parseFloat(o.preco) > 0 ? ' +' + reais(o.preco) : ''); }).join('\n') + '\n'; });
+    // exemplo montado com as opcoes de verdade
+    const ex = []; const exNomes = [];
+    gs.forEach((g, gi) => {
+      const max = parseInt(g.qtd, 10) || 0; const idx = m.findIndex((x) => x.gi === gi) + 1;
+      if (!idx) return;
+      if (g.obrigatorio || ex.length === 0) {
+        const vezes = !g.obrigatorio && (max === 0 || max >= 2) ? 2 : 1;
+        for (let v = 0; v < vezes; v++) ex.push(idx);
+        exNomes.push((vezes > 1 ? vezes + 'x ' : '') + g.opcoes[0].nome);
+      }
+    });
+    const temObrig = gs.some((g) => g.obrigatorio);
+    txt += '\n✍️ Responda *numa mensagem só* com os números separados por espaço. Pra pedir 2 do mesmo, repita o número.';
+    if (ex.length) txt += '\nEx: *' + ex.join(' ') + '* = ' + exNomes.join(' e ');
+    txt += '\n📝 Observação vai junto: *' + (ex.length ? ex.join(' ') + ' ' : '') + 'obs sem cebola*';
+    if (!temObrig) txt += '\nNão quer nenhum? Responda *0*.';
+    return txt;
+  }
+  function lerAdic(p, gs, texto) {
+    let t = String(texto || '').trim(); let obs = '';
+    const mo = t.match(/\bobs\b[:.\-\s]*([\s\S]*)$/i);
+    if (mo) { obs = mo[1].trim(); t = t.slice(0, mo.index); }
+    const nums = (t.match(/\d+/g) || []).map((x) => parseInt(x, 10));
+    const sobra = (' ' + t.replace(/\d+/g, ' ').replace(/[,;+]/g, ' ') + ' ').replace(/\s(e|mais|com)\s/gi, ' ').replace(/\s+/g, ' ').trim();
+    if (!obs && /[a-zà-ú]{3,}/i.test(sobra)) obs = sobra; // "1 5 sem cebola" -> obs
+    const m = mapaAdic(gs);
+    if (!nums.length && !obs) return { erro: 'Responda com os números das opções 😉 (a lista está na mensagem acima).' };
+    const escolhidos = nums.filter((x) => x !== 0);
+    const fora = escolhidos.filter((x) => !m[x - 1]);
+    if (fora.length) return { erro: 'O número ' + fora[0] + ' não está na lista 😅 Responda de novo.' };
+    const cont = gs.map(() => ({}));
+    escolhidos.forEach((x) => { const it = m[x - 1]; cont[it.gi][it.oi] = (cont[it.gi][it.oi] || 0) + 1; });
+    for (let gi = 0; gi < gs.length; gi++) {
+      const g = gs[gi]; const max = parseInt(g.qtd, 10) || 0;
+      const tot = Object.values(cont[gi]).reduce((a, b) => a + b, 0);
+      if (g.obrigatorio && tot === 0) return { erro: 'Faltou escolher em *' + g.nome + '* (obrigatório) 😉 Responda de novo com todos os números.' };
+      if (max > 0 && tot > max) return { erro: 'Em *' + g.nome + '* dá pra escolher até ' + max + ' 😉 Responda de novo.' };
+    }
+    let extra = 0; const ad = [];
+    gs.forEach((g, gi) => Object.keys(cont[gi]).map(Number).sort((a, b) => a - b).forEach((oi) => {
+      const q = cont[gi][oi]; const o = g.opcoes[oi]; const pr = (parseFloat(o.preco) || 0) * q; extra += pr;
+      ad.push(g.nome + ': ' + (q > 1 ? q + 'x ' : '') + o.nome + (pr > 0 ? ' (+R$' + pr.toFixed(2) + ')' : ''));
+    }));
+    return { extra, ad, obs: obs.slice(0, 200) };
+  }
   const totalItens = (car) => car.reduce((s, i) => s + (parseFloat(i.preco) || 0), 0);
   function linhasCarrinho(car) { return car.map((i, k) => '• ' + i.nome + (i.adicionais && i.adicionais.length ? ' (' + i.adicionais.map((a) => a.replace(/^[^:]+:\s*/, '').replace(/\s*\(\+R\$[\d.]+\)/, '')).join(', ') + ')' : '') + ' – ' + reais(i.preco) + (i.obs ? '\n   📝 ' + i.obs : '')).join('\n'); }
   const msgCarrinho = (car) => '🛒 *Seu pedido até agora:*\n' + linhasCarrinho(car) + '\n\nTotal dos produtos: *' + reais(totalItens(car)) + '*\n\nO que deseja fazer?\n' + n(1) + 'Adicionar mais produtos\n' + n(2) + 'Finalizar pedido\n' + n(3) + 'Remover um item';
@@ -461,8 +513,18 @@ module.exports = function instalarAtendente(ctx) {
         if (!p) { naoEntendi(); diz(msgProds(cat)); return; }
         est.atual = { id: p.id, gi: 0, escolhas: [] };
         const gs = varsDe(p);
-        if (gs.length) { est.etapa = 'var'; diz(msgGrupo(p, gs[0])); return; }
+        if (gs.length) { est.etapa = 'adic'; diz(msgAdic(p, gs)); return; }
         est.etapa = 'obs'; diz('*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n\nAlguma observação? (ex: sem cebola)\nEscreva aqui ou responda *0* pra pular.'); return;
+      }
+      case 'adic': {
+        const p = await produto(loja, est.atual && est.atual.id); if (!p) return irCats(loja, est, diz);
+        const gs = varsDe(p);
+        const r = lerAdic(p, gs, t);
+        if (r.erro) { diz(r.erro); return; }
+        est.carrinho = est.carrinho || [];
+        est.carrinho.push({ id: p.id, nome: nomeProd(p), preco: r2((parseFloat(p.preco) || 0) + r.extra), adicionais: r.ad, obs: r.obs, valido_promocao: p.valido_promocao !== false });
+        est.atual = null; est.etapa = 'carrinho';
+        diz('✅ Adicionado!\n\n' + msgCarrinho(est.carrinho)); return;
       }
       case 'var': {
         const p = await produto(loja, est.atual && est.atual.id); if (!p) return irCats(loja, est, diz);
@@ -502,7 +564,7 @@ module.exports = function instalarAtendente(ctx) {
         if (!p) { naoEntendi(); diz(est.sugTxt || ''); return; }
         est.atual = { id: p.id, gi: 0, escolhas: [] };
         const gs = varsDe(p);
-        if (gs.length) { est.etapa = 'var'; diz(msgGrupo(p, gs[0])); return; }
+        if (gs.length) { est.etapa = 'adic'; diz(msgAdic(p, gs)); return; }
         est.etapa = 'obs'; diz('*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n\nAlguma observação?\nEscreva aqui ou responda *0* pra pular.'); return;
       }
       case 'remover':
