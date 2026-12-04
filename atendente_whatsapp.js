@@ -483,7 +483,7 @@ module.exports = function instalarAtendente(ctx) {
 
     switch (est.etapa) {
       case 'novo':
-        est.etapa = 'menu'; est.carrinho = est.carrinho || []; if (!est.carrinho.length) est.sugFeita = false;
+        est.etapa = 'menu'; est.carrinho = est.carrinho || []; if (!est.carrinho.length) { est.sugFeita = false; est.telConf = false; est.receber = null; }
         diz(msgMenu(loja)); return;
       case 'menu':
         if (x === 1) { diz('🛒 Faça seu pedido pelo nosso cardápio virtual:\n' + linkDe(loja) + '\n\nSe preferir, responda *2* pra pedir por aqui.'); return; }
@@ -638,6 +638,20 @@ module.exports = function instalarAtendente(ctx) {
         if (x === 9) { diz('👍 Já chamei um atendente da loja pra te ajudar com o endereço. Aguarde um pouquinho!'); pausar('atendente'); est.etapa = 'fim'; return; }
         diz(msgLoc()); return;
       }
+      case 'tel_conf':
+        if (x === 1) { est.telConf = true; est.receber = null; return iniciarEndereco(loja, tel, est, diz); }
+        if (x === 2) { est.etapa = 'rec_nome'; diz('Qual o *nome* de quem vai receber?'); return; }
+        naoEntendi(); diz(msgTelConf(tel)); return;
+      case 'rec_nome':
+        if (t.length < 2) { diz('Qual o *nome* de quem vai receber?'); return; }
+        est.receber = { nome: t.slice(0, 80) }; est.etapa = 'rec_tel'; diz('📞 Qual o *telefone* de quem vai receber? (com DDD, ex: 54 99999-9999)'); return;
+      case 'rec_tel': {
+        const rt = telBR(t);
+        if (rt.length !== 11) { diz('Esse número não parece certo 😅 Mande com DDD, ex: 54 99999-9999'); return; }
+        est.receber = Object.assign(est.receber || {}, { tel: rt }); est.telConf = true;
+        diz('👍 Anotado! O motoboy vai ligar pra *' + est.receber.nome + '* no ' + telTxt(rt) + '.');
+        return iniciarEndereco(loja, tel, est, diz);
+      }
       case 'loc_conf':
         if (x === 1) { est.etapa = 'loc_numero'; diz(msgNumeroLoc(est)); return; }
         if (x === 2) { est.etapa = 'loc_rua'; diz('Qual o nome certo da sua *rua*?'); return; }
@@ -681,6 +695,7 @@ module.exports = function instalarAtendente(ctx) {
     est.etapa = 'conf_loc';
     diz('📍 Seu endereço deu *neste ponto do mapa* 👇\n' + textoEnd(est.end) + '\n\nEstá certo?\n' + n(1) + 'Sim, está certo\n' + n(2) + 'Não, vou mandar minha localização', null, { lat: est.end.lat, lng: est.end.lng, nome: textoEnd(est.end).slice(0, 80) });
   }
+  const msgTelConf = (tel) => '📞 Quando chegar, o motoboy vai ligar no *' + telTxt(tel) + '*. Está certo?\n' + n(1) + 'Sim, esse número\n' + n(2) + 'Outro número (o pedido é pra outra pessoa)';
   const msgNumeroLoc = (est) => '👍 Certo! Qual o *número* da casa/prédio?' + (est.end.numero ? ' (responda 0️⃣ se é ' + est.end.numero + ')' : '');
   async function usarLocalizacao(est, lat, lng, diz) {
     est.locPendente = null;
@@ -720,6 +735,7 @@ module.exports = function instalarAtendente(ctx) {
   async function iniciarEndereco(loja, tel, est, diz) {
     if (!(est.carrinho || []).length) return irCats(loja, est, diz);
     if (!est.nome) { const nm = await nomeConhecido(loja, tel); if (nm) est.nome = nm; else { est.etapa = 'nome'; diz('Pra finalizar, qual o seu *nome*?'); return; } }
+    if (!est.telConf) { est.etapa = 'tel_conf'; diz(msgTelConf(tel)); return; }
     if (est.locPendente) { const lp = est.locPendente; est.end = { cidade: cidadeLoja(loja) }; return usarLocalizacao(est, lp.lat, lp.lng, diz); }
     const ops = await enderecosSalvos(loja, tel);
     if (ops.length) { est.salvos = ops; est.etapa = 'end_escolha'; diz(msgSalvos(ops)); return; }
@@ -782,7 +798,7 @@ module.exports = function instalarAtendente(ctx) {
     est.resumoTxt = '📝 *Resumo do pedido*\n\n' + linhasCarrinho(est.carrinho) + '\n\n' +
       (est.desconto > 0 ? '🎉 Promoção' + (est.promo ? ' ' + est.promo : '') + ': -' + reais(est.desconto) + '\n' : '') +
       'Produtos: ' + reais(est.produtos) + '\n🛵 Entrega: ' + (est.fechado && est.semValorEntrega ? 'a loja vai te informar' : reais(est.tele)) + (est.pag === 'cartao_credito' || est.pag === 'cartao_debito' ? ' (ida e volta)' : '') + '\n*Total: ' + reais(total) + (est.fechado && est.semValorEntrega ? ' + entrega' : '') + '*\n\n' +
-      '👤 ' + (est.nome || '') + '\n📍 ' + textoEnd(est.end) + (est.end.ref ? '\n   Ref.: ' + est.end.ref : '') + '\n' +
+      '👤 ' + (est.nome || '') + (est.receber && est.receber.tel ? '\n📞 Recebe: ' + est.receber.nome + ' – ' + telTxt(est.receber.tel) : '') + '\n📍 ' + textoEnd(est.end) + (est.end.ref ? '\n   Ref.: ' + est.end.ref : '') + '\n' +
       '💰 ' + (est.pag === 'combinar_loja' ? 'Forma de pagamento: combinar com a loja' : NOME_PAG[est.pag]) + (est.pag === 'dinheiro' && est.troco ? ' (troco pra ' + reais(est.troco) + ')' : '') + (AVISO_PAG[est.pag] && !est.fechado ? '\n' + AVISO_PAG[est.pag] : '') + '\n\n' +
       n(1) + 'Confirmar pedido\n' + n(2) + 'Alterar itens\n' + n(3) + 'Cancelar';
     est.etapa = 'resumo'; diz(est.resumoTxt);
@@ -791,7 +807,7 @@ module.exports = function instalarAtendente(ctx) {
     const e = est.end; const el = enderecoLoja(loja);
     const itens = est.carrinho.map((i) => '1x ' + i.nome + (i.adicionais && i.adicionais.length ? ' [' + i.adicionais.join(' | ') + ']' : '') + (i.obs ? ' (obs: ' + i.obs + ')' : '') + ' (R$' + (parseFloat(i.preco) || 0).toFixed(2) + ')').join(' | ');
     const obsPromo = est.desconto > 0 ? ' | 🎉 PROMOÇÃO: ' + (est.promo || 'Promoção') + ' - Desconto R$ ' + est.desconto.toFixed(2) + ' nos produtos (loja arca com o desconto)' : '';
-    const obsEnt = [est.fechado && est.pag ? '💰 Cliente vai pagar: ' + (NOME_PAG[est.pag] || est.pag).replace(/^\S+\s/, '') + (est.pag === 'pix_direto' ? ' (código Pix mandado pelo robô)' : '') : '', e.ref ? 'Ref.: ' + e.ref : '', est.pag === 'dinheiro' && est.troco ? 'Troco para ' + reais(est.troco) : '', e.porLocalizacao ? '📍 Localização exata do cliente (mandada pelo WhatsApp, mais certa que o endereço): https://maps.google.com/?q=' + e.lat + ',' + e.lng : '', '🤖 Pedido feito pelo atendente do WhatsApp'].filter(Boolean).join(' | ');
+    const obsEnt = [est.fechado && est.pag ? '💰 Cliente vai pagar: ' + (NOME_PAG[est.pag] || est.pag).replace(/^\S+\s/, '') + (est.pag === 'pix_direto' ? ' (código Pix mandado pelo robô)' : '') : '', e.ref ? 'Ref.: ' + e.ref : '', est.pag === 'dinheiro' && est.troco ? 'Troco para ' + reais(est.troco) : '', e.porLocalizacao ? '📍 Localização exata do cliente (mandada pelo WhatsApp, mais certa que o endereço): https://maps.google.com/?q=' + e.lat + ',' + e.lng : '', est.receber && est.receber.tel ? '📞 Receber: ' + est.receber.nome + ' – ' + telTxt(est.receber.tel) + ' (ligar pra esse número)' : '', '🤖 Pedido feito pelo atendente do WhatsApp'].filter(Boolean).join(' | ');
     const corpo = {
       loja_user: loja.username, loja_name: loja.name, endereco_coleta: el.texto, bairro_coleta: el.bairro,
       endereco_entrega: [e.rua, e.numero, e.bairro, e.cidade].filter(Boolean).join(', ') + (e.complemento ? ' - ' + e.complemento : ''),
@@ -828,7 +844,7 @@ module.exports = function instalarAtendente(ctx) {
       } else diz('💸 A loja vai te passar a chave Pix por aqui.');
     }
     try { await pool.query('UPDATE orders SET cobpix_enviada=true WHERE id=$1', [pedido.id]); } catch (e3) {} // ja confirmado aqui: o Premium de confirmacao nao manda de novo
-    est.etapa = 'fim'; est.carrinho = []; est.ultimoPedido = pedido.id; est.sugFeita = false;
+    est.etapa = 'fim'; est.carrinho = []; est.ultimoPedido = pedido.id; est.sugFeita = false; est.telConf = false; est.receber = null;
     pausar('pedido_feito'); // depois do pedido (comprovante, duvidas) quem conversa e a loja
   }
 
