@@ -51,7 +51,10 @@ module.exports = function instalarAtendente(ctx) {
       'ALTER TABLE orders ADD COLUMN IF NOT EXISTS cobpix_valor NUMERIC(10,2)',
       `CREATE TABLE IF NOT EXISTS atend_sessao (id SERIAL PRIMARY KEY, loja_id INTEGER NOT NULL, telefone VARCHAR(20) NOT NULL, chat_id TEXT,
          estado JSONB DEFAULT '{}', cobradas INTEGER DEFAULT 0, pausado_ate BIGINT DEFAULT 0, motivo_pausa VARCHAR(30),
-         atualizado_em BIGINT DEFAULT 0, criado_em TIMESTAMP DEFAULT NOW(), UNIQUE (loja_id, telefone))`
+         atualizado_em BIGINT DEFAULT 0, criado_em TIMESTAMP DEFAULT NOW(), UNIQUE (loja_id, telefone))`,
+      'ALTER TABLE atend_sessao ADD COLUMN IF NOT EXISTS acum_valor NUMERIC(10,2) DEFAULT 0',
+      'ALTER TABLE atend_sessao ADD COLUMN IF NOT EXISTS acum_msgs INTEGER DEFAULT 0',
+      'ALTER TABLE atend_sessao ADD COLUMN IF NOT EXISTS acum_inicio BIGINT'
     ];
     for (const q of qs) { try { await pool.query(q); } catch (e) { console.error('[ATENDENTE] banco:', e.message); } }
   }
@@ -370,17 +373,46 @@ module.exports = function instalarAtendente(ctx) {
       const bloq = await Promise.resolve(saldoBloqueadoLoja(loja.username)).then((v) => parseFloat(v) || 0).catch(() => 0);
       const deb = await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2 AND COALESCE(credit,0) - $3 >= $1 RETURNING credit', [valor, loja.id, bloq]);
       if (!deb.rows.length) { console.log('[ATENDENTE] ' + loja.username + ' sem saldo: robo quieto'); return []; }
-      try {
-        await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao) VALUES ($1,$2,$3,$4)', [loja.id, TIPO_EVENTO, valor, 'Atendente WhatsApp - ' + cobrar + ' mensagem(ns)']);
-        await pool.query('UPDATE platform_wallet SET balance = balance + $1, total_ganho = total_ganho + $1, updated_at=NOW() WHERE id=1', [valor]);
-        await pool.query('INSERT INTO platform_events (tipo, valor, descricao) VALUES ($1,$2,$3)', ['receita_' + TIPO_EVENTO, valor, 'Atendente WhatsApp - ' + cobrar + ' msg (' + (loja.name || loja.username) + ')']);
-      } catch (eC) { console.error('[ATENDENTE] cobrança:', eC.message); }
+      // O saldo da loja sai na hora; o extrato e o caixa recebem UMA linha por atendimento (no pedido ou quando a conversa expira)
+      try { await pool.query('UPDATE atend_sessao SET acum_valor=COALESCE(acum_valor,0)+$3, acum_msgs=COALESCE(acum_msgs,0)+$4, acum_inicio=COALESCE(acum_inicio,$5) WHERE loja_id=$1 AND telefone=$2', [loja.id, tel, valor, cobrar, Date.now()]); }
+      catch (eC) { console.error('[ATENDENTE] cobrança:', eC.message); }
     }
     cobradas = est.etapa === 'fim' ? 0 : cobradas + cobrar;
     await pool.query('UPDATE atend_sessao SET estado=$3, cobradas=$4, atualizado_em=$5, chat_id=COALESCE($6, chat_id), pausado_ate=$7, motivo_pausa=$8 WHERE loja_id=$1 AND telefone=$2',
       [loja.id, tel, JSON.stringify(est), cobradas, Date.now(), b.chatId || null, pausar ? Date.now() + PAUSA_MS : 0, pausar ? (pausar === 'atendente' ? 'pediu_atendente' : pausar) : null]);
+    if (pausar === 'pedido_feito') await fecharAtendimento(loja.id, tel, est.ultimoPedido);
     return saida;
   }
+
+  // Lanca no extrato da loja e no caixa o total de um atendimento (uma linha so)
+  const hhmm = (ms) => new Date(ms).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit', timeZone: 'America/Sao_Paulo' });
+  const telTxt = (t) => { const d = String(t || ''); return d.length === 11 ? '(' + d.slice(0, 2) + ') ' + d.slice(2, 7) + '-' + d.slice(7) : d; };
+  async function fecharAtendimento(lojaId, tel, pedidoId) {
+    const cli = await pool.connect();
+    try {
+      await cli.query('BEGIN');
+      const r = await cli.query('SELECT acum_valor, acum_msgs, acum_inicio, atualizado_em FROM atend_sessao WHERE loja_id=$1 AND telefone=$2 FOR UPDATE', [lojaId, tel]);
+      const x = r.rows[0]; const valor = x ? r2(parseFloat(x.acum_valor) || 0) : 0;
+      if (!x || valor <= 0) { await cli.query('ROLLBACK'); return; }
+      await cli.query('UPDATE atend_sessao SET acum_valor=0, acum_msgs=0, acum_inicio=NULL WHERE loja_id=$1 AND telefone=$2', [lojaId, tel]);
+      const lj = (await cli.query('SELECT username, name FROM users WHERE id=$1', [lojaId])).rows[0] || {};
+      const n = parseInt(x.acum_msgs, 10) || 0;
+      const desc = 'Atendente WhatsApp - ' + (pedidoId ? 'Pedido #' + pedidoId : telTxt(tel) + ', ' + hhmm(parseInt(x.acum_inicio, 10) || Date.now()) + ' às ' + hhmm(parseInt(x.atualizado_em, 10) || Date.now()) + ' (sem pedido)') + ': ' + n + (n === 1 ? ' mensagem' : ' mensagens');
+      await cli.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao) VALUES ($1,$2,$3,$4)', [lojaId, TIPO_EVENTO, valor, desc]);
+      await cli.query('UPDATE platform_wallet SET balance = balance + $1, total_ganho = total_ganho + $1, updated_at=NOW() WHERE id=1', [valor]);
+      await cli.query('INSERT INTO platform_events (tipo, valor, descricao) VALUES ($1,$2,$3)', ['receita_' + TIPO_EVENTO, valor, desc + ' (' + (lj.name || lj.username || '') + ')']);
+      await cli.query('COMMIT');
+    } catch (e) { try { await cli.query('ROLLBACK'); } catch (e2) {} console.error('[ATENDENTE] fechar atendimento:', e.message); }
+    finally { cli.release(); }
+  }
+  // Conversas que pararam (expiraram) sem pedido: lanca o total
+  setInterval(async () => {
+    try {
+      await pronto;
+      const r = await pool.query('SELECT loja_id, telefone FROM atend_sessao WHERE COALESCE(acum_valor,0) > 0 AND atualizado_em < $1 AND COALESCE(pausado_ate,0) < $2 LIMIT 50', [Date.now() - EXPIRA_MS, Date.now()]);
+      for (const x of r.rows) await fecharAtendimento(x.loja_id, x.telefone, null);
+    } catch (e) {}
+  }, 5 * 60 * 1000).unref();
 
   function nums(texto) { return (String(texto).match(/\d+/g) || []).map((x) => parseInt(x, 10)); }
   function umNum(texto) { const t = String(texto).trim(); return /^\d{1,2}$/.test(t) ? parseInt(t, 10) : null; }
@@ -736,5 +768,5 @@ module.exports = function instalarAtendente(ctx) {
     } catch (e) { console.error('[ATENDENTE] cobrança Pix pedido #' + pedidoId + ':', e.message); }
   }
 
-  return { processar, PRECO_MSG };
+  return { processar, PRECO_MSG, fecharAtendimento };
 };
