@@ -466,7 +466,7 @@ module.exports = function instalarAtendente(ctx) {
     if (est.chamarAtendente) { delete est.chamarAtendente; if (!pausar) pausar = 'atendente'; }
     if (!pausar && est.etapa !== 'fim' && saida.length) {
       let k = saida.length - 1; while (k >= 0 && (saida[k].qr || saida[k].loc)) k--;
-      if (k >= 0 && !/Falar com atendente/.test(saida[k].texto)) saida[k].texto += '\n\n_🙋 Falar com atendente: envie_ *#*';
+      if (k >= 0 && !/falar com um atendente a qualquer momento/.test(saida[k].texto)) saida[k].texto += '\n\n🙋 _Pra falar com um atendente a qualquer momento, envie_ *#*';
     }
     // Teto por conversa sem pedido
     if (!pausar && !st.em_teste && cobradas + saida.length > TETO_SEM_PEDIDO && est.etapa !== 'fim') {
