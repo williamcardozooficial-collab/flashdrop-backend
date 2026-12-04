@@ -20,6 +20,7 @@ let _cf = null;
 let _cobpix = null; // Premium Cobranca Pix no WhatsApp (cobranca_pix.js)
 let _msgcli = null; // Premium mensagens pros clientes da loja (mensagens_clientes.js)
 let _atend = null; // Premium atendente do cardapio no WhatsApp (atendente_whatsapp.js)
+let _agend = null; // Tempo de preparo e pedidos agendados (agendamento.js)
 
 // Registra um evento de aceite/cancelamento/timeout de motoboy num pedido, para
 // manter o historico completo mesmo quando motoboy_id/motoboy_name do pedido
@@ -1398,6 +1399,8 @@ app.put('/settings/robo-pagamentos', authMiddleware, async (req, res) => {
 app.post('/orders', async (req, res) => {
   const d = req.body;
   // Cardapio com a Flash Drop fechada (chave do admin): o servidor marca so_cardapio e responde por aqui
+  // Agendamento (encomendas): confere dia/hora e grava agendado_para no pedido (agendamento.js)
+  if (_agend && await _agend.antesDoPost(req, res)) return;
   if (_cf && await _cf.antesDoPost(req, res)) return;
   // Horario de funcionamento: fechado -> nao cria pedido (exceto admin)
   try { const fech = await _bloqueioFuncionamento(req); if (fech) return res.status(403).json({ error: fech.mensagem, fechado: true, proxima_abertura: fech.proxima_abertura }); } catch (eFunc) { console.error('[FUNCIONAMENTO] Erro ao verificar:', eFunc.message); }
@@ -1709,7 +1712,9 @@ app.put('/orders/:id', async (req, res) => {
     }
     try { if (fields.valor_total !== undefined && prevOrderRes.rows.length > 0) { const oldValorTotal = parseFloat(prevOrderRes.rows[0].valor_total) || 0; const newValorTotal = parseFloat(fields.valor_total) || 0; const diffValor = newValorTotal - oldValorTotal; const lojaUserAjuste = order.loja_user || prevOrderRes.rows[0].loja_user; if (diffValor > 0 && lojaUserAjuste) { await pool.query('UPDATE users SET credit = credit - $1 WHERE username=$2', [diffValor, lojaUserAjuste]); const lojaEvResAjuste = await pool.query('SELECT id FROM users WHERE username=$1', [lojaUserAjuste]); if (lojaEvResAjuste.rows.length > 0) { await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao, order_id) VALUES ($1,$2,$3,$4,$5)', [lojaEvResAjuste.rows[0].id, 'ajuste_pedido', diffValor, 'Ajuste de pedido #' + req.params.id + ' (valor de entrega alterado de R$ ' + oldValorTotal.toFixed(2) + ' para R$ ' + newValorTotal.toFixed(2) + ')', req.params.id]); } } } } catch (eAjustePedido) { console.error('[AJUSTE_PEDIDO] Erro:', eAjustePedido.message); }
     // Notificar motoboys quando loja coloca pedido em preparo
-    if (fields.status === 'em_preparo' && bot && !_preparoRepetido) {
+    // Encomenda agendada pra longe: nao avisa os motoboys agora (o lancamento automatico avisa perto da hora)
+    const _agendLonge = !!(order.agendado_para && (parseInt(order.launch_at, 10) || 0) - Date.now() > 2 * 3600000);
+    if (fields.status === 'em_preparo' && bot && !_preparoRepetido && !_agendLonge) {
       try {
         const motoboys = await pool.query("SELECT id, telegram_id FROM users WHERE role='motoboy' AND online=true AND telegram_id IS NOT NULL AND (blocked IS NOT TRUE) AND (blocked_until IS NULL OR blocked_until <= (EXTRACT(EPOCH FROM NOW()) * 1000)::BIGINT)");
         let lojaNome = _txtPuro(order.loja_name);
@@ -5296,6 +5301,7 @@ _rota = require('./rota_ifood')({ app, pool, axios, bot, PORT, ADMIN_ID, sanitiz
 _cf = require('./cardapio_fechado')({ app, pool, axios, sanitize, tokenDe: _tokenDe, adminDe: _adminDe, estadoFuncionamento, configFuncionamento: _configFuncionamento, requisicaoDoAdmin: _requisicaoDoAdmin, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA, confirmarWhatsapp: (o, op) => (_cobpix ? _cobpix.enviarConfirmacao(o, op) : Promise.reject(new Error('Confirmação indisponível.'))) });
 _cobpix = require('./cobranca_pix')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _msgcli = require('./mensagens_clientes')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
+_agend = require('./agendamento')({ app, pool, tokenDe: _tokenDe });
 _atend = require('./atendente_whatsapp')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotSecret: _LOJA_BOT_SECRET_ROTA, calcTele: (d) => _freteCheioCalculado(d), disponibilidadePagamento, estadoFuncionamento, configFuncionamento: _configFuncionamento, gerarPix: require('./cobranca_pix').gerarPixCopiaCola, porta: PORT });
 // Testes automatizados (so com FD_TEST=1): acesso aos jobs para simular o tempo
 if (process.env.FD_TEST === '1') global.__fdTest = { autoOffline: checkMotoboyAutoOffline, offlineDiario: checkOfflineDiarioMotoboys, msgDisponivelSecundario: _msgDisponivelSecundario, msgPreparoSecundario: _msgPreparoSecundario, checkLateArrivals, checkAndLaunchOrders, histDisponivel: _histDisponivel, premiacaoRota: _premiacaoRota, rota: () => _rota };
