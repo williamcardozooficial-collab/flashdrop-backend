@@ -8,7 +8,7 @@
 // Mensagem que nao sai em 48h expira sem cobrar. Cliente que responde SAIR: o robo da loja marca "Nao enviar" (POST /msg-clientes/sair); a loja tambem pode marcar no cadastro.
 const PRECO_MSG = 0.20;
 const TIPO_EVENTO = 'premium_mensagem_cliente';
-const INTERVALO_MIN_MS = 1000, INTERVALO_MAX_MS = 30 * 1000;
+const INTERVALO_MIN_MS = 10 * 1000, INTERVALO_MAX_MS = 40 * 1000; // intervalo aleatorio entre mensagens (anti-bloqueio)
 const intervaloAleatorio = () => INTERVALO_MIN_MS + Math.floor(Math.random() * (INTERVALO_MAX_MS - INTERVALO_MIN_MS + 1));
 const EXPIRA_MS = 48 * 3600 * 1000;
 const RODAPE = '\n\n_Não quer mais receber essas mensagens? Responda *SAIR*._';
