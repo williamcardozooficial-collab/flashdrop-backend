@@ -379,9 +379,10 @@ module.exports = function instalarAtendente(ctx) {
     for (let gi = 0; gi < gs.length; gi++) {
       const g = gs[gi]; const max = parseInt(g.qtd, 10) || 0;
       const tot = Object.values(cont[gi]).reduce((a, b) => a + b, 0);
-      if (g.obrigatorio && tot === 0) return { erro: 'Faltou escolher em *' + LETRAS[gi] + ') ' + String(g.nome).toUpperCase() + '* (obrigatório) 😉 Responda de novo com todos os códigos.' };
       if (max > 0 && tot > max) return { erro: 'Em *' + LETRAS[gi] + ') ' + String(g.nome).toUpperCase() + '* dá pra escolher até ' + max + ' 😉 Responda de novo.' };
     }
+    const faltam = gs.map((g, gi) => (g.obrigatorio && !Object.keys(cont[gi]).length ? gi : -1)).filter((gi) => gi >= 0);
+    if (faltam.length) return { faltam, codigos: pares.map((x) => x.cod), obs }; // "0" ou so opcionais: pede so o obrigatorio
     let extra = 0; const ad = [];
     gs.forEach((g, gi) => Object.keys(cont[gi]).map(Number).sort((a, b) => a - b).forEach((oi) => {
       const q = cont[gi][oi]; const o = g.opcoes[oi]; const pr = (parseFloat(o.preco) || 0) * q; extra += pr;
@@ -546,8 +547,20 @@ module.exports = function instalarAtendente(ctx) {
       case 'adic': {
         const p = await produto(loja, est.atual && est.atual.id); if (!p) return irCats(loja, est, diz);
         const gs = varsDe(p);
-        const r = lerAdic(p, gs, t);
-        if (r.erro) { diz(r.erro); return; }
+        const prev = est.atual.adicPrev || '';
+        let tN = t;
+        // Ja tinha anotado: da resposta nova so vale o grupo que faltava (se ele mandar tudo de novo, nao duplica)
+        if (est.atual.adicFaltam) { const ok = est.atual.adicFaltam; tN = t.replace(/\b([a-z])\s?(\d{1,2})\b/gi, (m0, L) => (ok.indexOf(L.toUpperCase()) !== -1 ? m0 : ' ')); if (gs.length > 1) tN = tN.replace(/(^|\s)(\d{1,2})(?=\s|$|,)/g, (m0, sp, d) => sp + ok[0] + d); }
+        const r = lerAdic(p, gs, (prev ? prev + ' ' : '') + tN);
+        if (!r.obs && est.atual.adicObs) r.obs = est.atual.adicObs;
+        if (r.faltam) {
+          // Ja anotou o que veio; pede so o grupo obrigatorio que falta
+          est.atual.adicPrev = r.codigos.join(' '); est.atual.adicObs = r.obs || est.atual.adicObs || ''; est.atual.adicFaltam = r.faltam.map((gi) => LETRAS[gi]);
+          const gf = gs[r.faltam[0]]; const L = LETRAS[r.faltam[0]];
+          diz((r.codigos.length ? '👍 Anotei: *' + r.codigos.join(', ') + '*.\n' : '') + 'Agora falta escolher em *' + L + ') ' + String(gf.nome).toUpperCase() + '* (obrigatório):\n' + gf.opcoes.map((o, oi) => '*' + L + (oi + 1) + '* – ' + o.nome + (parseFloat(o.preco) > 0 ? ' +' + reais(o.preco) : '')).join('\n') + '\n\nResponda só com o código, ex: *' + L + '1*');
+          return;
+        }
+        if (r.erro) { est.atual.adicPrev = ''; est.atual.adicFaltam = null; diz(r.erro); return; }
         est.carrinho = est.carrinho || [];
         est.carrinho.push({ id: p.id, nome: nomeProd(p), preco: r2((parseFloat(p.preco) || 0) + r.extra), adicionais: r.ad, obs: r.obs, valido_promocao: p.valido_promocao !== false });
         est.atual = null; est.etapa = 'carrinho';
@@ -834,16 +847,17 @@ module.exports = function instalarAtendente(ctx) {
     const e = est.end; const el = enderecoLoja(loja);
     const itens = est.carrinho.map((i) => '1x ' + i.nome + (i.adicionais && i.adicionais.length ? ' [' + i.adicionais.join(' | ') + ']' : '') + (i.obs ? ' (obs: ' + i.obs + ')' : '') + ' (R$' + (parseFloat(i.preco) || 0).toFixed(2) + ')').join(' | ');
     const obsPromo = est.desconto > 0 ? ' | 🎉 PROMOÇÃO: ' + (est.promo || 'Promoção') + ' - Desconto R$ ' + est.desconto.toFixed(2) + ' nos produtos (loja arca com o desconto)' : '';
-    const obsEnt = [est.fechado && est.pag ? '💰 Cliente vai pagar: ' + (NOME_PAG[est.pag] || est.pag).replace(/^\S+\s/, '') + (est.pag === 'pix_direto' ? ' (código Pix mandado pelo robô)' : '') : '', e.ref ? 'Ref.: ' + e.ref : '', est.pag === 'dinheiro' && est.troco ? 'Troco para ' + reais(est.troco) : '', e.porLocalizacao ? '📍 Localização exata do cliente (mandada pelo WhatsApp, mais certa que o endereço): https://maps.google.com/?q=' + e.lat + ',' + e.lng : '', est.receber && est.receber.tel ? '📞 Receber: ' + est.receber.nome + ' – ' + telTxt(est.receber.tel) + ' (ligar pra esse número)' : '', '🤖 Pedido feito pelo atendente do WhatsApp'].filter(Boolean).join(' | ');
+    const compEnt = [e.complemento, e.ref ? 'Ref.: ' + e.ref : ''].filter(Boolean).join(' - ');
+    const obsEnt = [est.fechado && est.pag ? '💰 Cliente vai pagar: ' + (NOME_PAG[est.pag] || est.pag).replace(/^\S+\s/, '') + (est.pag === 'pix_direto' ? ' (código Pix mandado pelo robô)' : '') : '', est.pag === 'dinheiro' && est.troco ? 'Troco para ' + reais(est.troco) : '', e.porLocalizacao ? '📍 Localização exata do cliente (mandada pelo WhatsApp, mais certa que o endereço): https://maps.google.com/?q=' + e.lat + ',' + e.lng : '', est.receber && est.receber.tel ? '📞 Receber: ' + est.receber.nome + ' – ' + telTxt(est.receber.tel) + ' (ligar pra esse número)' : '', '🤖 Pedido feito pelo atendente do WhatsApp'].filter(Boolean).join(' | ');
     const corpo = {
       loja_user: loja.username, loja_name: loja.name, endereco_coleta: el.texto, bairro_coleta: el.bairro,
-      endereco_entrega: [e.rua, e.numero, e.bairro, e.cidade].filter(Boolean).join(', ') + (e.complemento ? ' - ' + e.complemento : ''),
+      endereco_entrega: [e.rua, e.numero, e.bairro, e.cidade].filter(Boolean).join(', ') + (compEnt ? ' - ' + compEnt : ''),
       bairro_destino: e.bairro || null, nome_cliente: est.nome || 'Cliente WhatsApp', telefone_cliente: tel, cpf_cliente: null,
       cod_pedido: 'WA-' + Date.now().toString().slice(-6), cobrar_cliente: 'sim', valor_pedido: est.produtos, valor_produtos: est.produtos,
       valor_taxa_entrega: est.tele, desconto_promocao: est.desconto || 0, nome_promocao: est.promo || null, distancia: est.km,
       tipo_pagamento: est.fechado ? 'combinar_loja' : est.pag, valor_total: est.tele, valor_motoboy: 0, comissao: 0, obs_coleta: 'Itens: ' + itens + obsPromo,
       obs_entrega_loja: obsEnt, plataforma: 'cardapio', entrega_tipo: 'loja', status: 'pendente', complemento_coleta: null,
-      complemento_entrega: e.complemento || null, coleta_lat: (est.coordLoja && est.coordLoja.lat) || parseFloat(loja.lat) || null, coleta_lng: (est.coordLoja && est.coordLoja.lng) || parseFloat(loja.lng) || null, entrega_lat: e.lat, entrega_lng: e.lng
+      complemento_entrega: compEnt || null, coleta_lat: (est.coordLoja && est.coordLoja.lat) || parseFloat(loja.lat) || null, coleta_lng: (est.coordLoja && est.coordLoja.lng) || parseFloat(loja.lng) || null, entrega_lat: e.lat, entrega_lng: e.lng
     };
     const chave = loja.username + '|' + fim10(tel);
     app.locals.atendCriando.add(chave);
