@@ -288,7 +288,19 @@ module.exports = function instalarCobrancaPix(ctx) {
 
   // Pedido criado pelo atendente do WhatsApp ja mandou o resumo e o Pix na conversa: nao confirma de novo
   const aoChegar = (order) => { const k = order && (order.loja_user + '|' + String(order.telefone_cliente || '').replace(/\D/g, '').slice(-10)); if (app.locals && app.locals.atendCriando && app.locals.atendCriando.has(k)) return Promise.resolve(); return aoPreparar(order, 0); };
-  return { aoChegar, aoPreparar, enviarConfirmacao, montarMensagem, gerarPixCopiaCola, normalizarChave };
+  // Aviso de pedido cancelado pela loja (sem custo). So pra quem falou com o robo / recebeu a confirmacao no WhatsApp.
+  async function avisarCancelado(order) {
+    if (!order || !order.loja_user) return;
+    const tel = String(order.telefone_cliente || '').replace(/\D/g, '');
+    if (tel.length < 10 || order.plataforma === 'ifood') return;
+    const falou = order.cobpix_enviada || /atendente do WhatsApp/.test(order.obs_entrega_loja || '') || ['cardapio', 'cardapio_aceito'].indexOf(order.plataforma) !== -1 || order.so_cardapio;
+    if (!falou) return;
+    const ehPix = order.tipo_pagamento === 'pix_direto' || order.tipo_pagamento === 'pix' || /Cliente vai pagar: PIX/.test(order.obs_entrega_loja || '');
+    const msg = '❌ *Seu pedido #' + order.id + ' foi cancelado pela loja.*' + (ehPix ? '\n\nSe você já pagou o Pix, fale com a loja aqui pra combinar a devolução.' : '') + '\n\nQualquer dúvida, é só chamar aqui. 😉';
+    try { await enviarBot(order.loja_user, order.telefone_cliente, msg); }
+    catch (e) { console.error('[CANCELADO] aviso pedido #' + order.id + ':', e.message); }
+  }
+  return { aoChegar, aoPreparar, enviarConfirmacao, montarMensagem, gerarPixCopiaCola, normalizarChave, avisarCancelado };
 };
 module.exports.gerarPixCopiaCola = gerarPixCopiaCola;
 module.exports.normalizarChave = normalizarChave;

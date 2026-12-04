@@ -44,6 +44,7 @@ module.exports = function instalarAtendente(ctx) {
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_formas VARCHAR(60) DEFAULT 'dinheiro,cartao,pix'",
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS cobpix_teste_ate BIGINT',
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_online_desde BIGINT',
+      'ALTER TABLE orders ADD COLUMN IF NOT EXISTS comprovante_em BIGINT',
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_ligado_em BIGINT',
       // Hora em que a loja ficou online (vale pra qualquer lugar que liga a loja): o robo responde so mensagens dai em diante
       `CREATE OR REPLACE FUNCTION fd_loja_online_desde() RETURNS trigger AS $$ BEGIN
@@ -172,6 +173,21 @@ module.exports = function instalarAtendente(ctx) {
       const desde = {};
       r.rows.forEach((x) => { const d = Math.max(parseInt(x.loja_online_desde, 10) || 0, parseInt(x.atend_ligado_em, 10) || 0); if (d) desde[x.username] = d; });
       res.json({ lojas: r.rows.map((x) => x.username), desde });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+  // Cliente mandou foto/arquivo no WhatsApp da loja: se tem pedido no Pix aguardando, marca "mandou o comprovante"
+  app.post('/atendente/comprovante', async (req, res) => {
+    try {
+      if (!segredoOk(req)) return res.status(403).json({ error: 'Unauthorized' });
+      await pronto;
+      const b = req.body || {}; const tel = telBR(b.phone); if (tel.length < 10) return res.json({ ok: false });
+      const r = await pool.query(`UPDATE orders SET comprovante_em=$3 WHERE id = (
+          SELECT id FROM orders WHERE loja_user=$1 AND right(regexp_replace(COALESCE(telefone_cliente,''),'\\D','','g'),8)=$2
+            AND status NOT IN ('cancelado','entregue') AND created_at > NOW() - INTERVAL '6 hours'
+            AND (tipo_pagamento IN ('pix_direto','pix') OR obs_entrega_loja LIKE '%Cliente vai pagar: PIX%')
+          ORDER BY id DESC LIMIT 1) RETURNING id`, [String(b.lojaId || ''), tel.slice(-8), Date.now()]);
+      if (r.rows.length) console.log('[ATENDENTE] comprovante do pedido #' + r.rows[0].id);
+      res.json({ ok: !!r.rows.length, pedido: r.rows.length ? r.rows[0].id : null });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
   // Alguem da loja respondeu pelo celular: o robo para nessa conversa

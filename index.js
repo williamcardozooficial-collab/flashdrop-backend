@@ -1702,6 +1702,8 @@ app.put('/orders/:id', async (req, res) => {
     const order = r.rows[0];
     const _preparoRepetido = _travaPreparo && prevOrderRes.rows[0] && prevOrderRes.rows[0].status === 'em_preparo';
     if (_preparoRepetido) console.log('[PREPARO] Pedido #' + req.params.id + ': ja estava em preparo, aviso nao reenviado.');
+    // Loja cancelou: avisa o cliente no WhatsApp (pedidos em que ele recebeu mensagem do robo da loja)
+    if (fields.status === 'cancelado' && prevOrderRes.rows[0] && prevOrderRes.rows[0].status !== 'cancelado' && _cobpix && _cobpix.avisarCancelado) { _cobpix.avisarCancelado(order).catch(function () {}); }
     if (fields.status === 'aceito' && fields.motoboy_id) {
       registrarEventoMotoboyPedido(order.id, fields.motoboy_id, fields.motoboy_name || order.motoboy_name, 'aceito', null);
     }
