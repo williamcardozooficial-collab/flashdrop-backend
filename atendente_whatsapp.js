@@ -692,7 +692,7 @@ module.exports = function instalarAtendente(ctx) {
     // Confere a rua/bairro que o mapa achou (o pino vale pra tele; o nome do bairro fica como o cliente diz)
     if (!est.end.rua) { est.etapa = 'loc_rua'; diz('📍 Localização recebida!\n\nQual o nome da sua *rua*?'); return; }
     est.etapa = 'loc_conf';
-    diz('📍 Localização recebida! Ela bate na *' + est.end.rua + '*' + (est.end.bairro ? ', bairro *' + est.end.bairro + '*' : '') + '.\n\nEstá certo?\n' + n(1) + 'Sim, está certo\n' + n(2) + 'A rua está errada\n' + n(3) + 'O bairro é outro');
+    diz('📍 Localização recebida! Ela bate na *' + est.end.rua + '*' + (est.end.bairro ? ', bairro *' + est.end.bairro + '*' : '') + '.\n\n_Obs: às vezes o mapa mostra outro nome de bairro. O importante é a *rua* estar certa_ 😉\n\nEstá certo?\n' + n(1) + 'Sim, está certo\n' + n(2) + 'A rua está errada\n' + n(3) + 'O bairro é outro');
   }
   // Sugestao antes de finalizar (a loja liga e escolhe a categoria/produtos): oferece uma vez por pedido,
   // e nao oferece se o cliente ja pegou algo daquela categoria/daqueles produtos
