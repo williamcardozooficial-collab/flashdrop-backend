@@ -8,7 +8,7 @@
 // So com a loja online (cardapio aberto) e so em conversa privada. Se alguem da loja responder pelo celular, ou clicar
 // em "Assumir" no painel, o robo para naquela conversa (30 min, ou ate a loja clicar em "Devolver pro robo"). R$ 0,10 por mensagem enviada pelo robo (7 dias gratis
 // na 1a vez); teto de 40 mensagens cobradas por conversa sem pedido -> passa pra loja.
-const PRECO_PIX = 0.50; const PRECO_MSG = 0.10;
+const PRECO_PIX = 0.50; const PRECO_MSG = 0.07;
 const DIAS_TESTE = 7;
 const TETO_SEM_PEDIDO = 40;
 const PAUSA_MS = 30 * 60 * 1000;
