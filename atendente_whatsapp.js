@@ -341,26 +341,22 @@ module.exports = function instalarAtendente(ctx) {
   }
   // Todos os adicionais numa mensagem so, numerados em sequencia (1, 2, 3... atravessando os grupos)
   function regraGrupo(g) { const max = parseInt(g.qtd, 10) || 0; return g.obrigatorio ? (max === 1 ? 'obrigatório, escolha 1' : 'obrigatório' + (max > 1 ? ', até ' + max : '')) : (max === 1 ? 'opcional, até 1' : 'opcional' + (max > 1 ? ', até ' + max : '')); }
-  function mapaAdic(gs) { const m = []; gs.forEach((g, gi) => g.opcoes.forEach((o, oi) => m.push({ gi, oi, o }))); return m; }
+  // Todos os adicionais numa mensagem so: cada grupo com uma letra (A, B, C...) e cada opcao A1, A2, B1...
+  const LETRAS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
   function msgAdic(p, gs) {
-    const m = mapaAdic(gs); let k = 0;
     let txt = '*' + nomeProd(p).toUpperCase() + '* – ' + reais(p.preco) + '\n';
-    gs.forEach((g) => { txt += '\n*' + String(g.nome).toUpperCase() + '* (' + regraGrupo(g) + ')\n' + g.opcoes.map((o) => { k++; return n(k) + o.nome + (parseFloat(o.preco) > 0 ? ' +' + reais(o.preco) : ''); }).join('\n') + '\n'; });
-    // exemplo montado com as opcoes de verdade
+    gs.forEach((g, gi) => { const L = LETRAS[gi]; txt += '\n*' + L + ') ' + String(g.nome).toUpperCase() + '* (' + regraGrupo(g) + ')\n' + g.opcoes.map((o, oi) => '*' + L + (oi + 1) + '* – ' + o.nome + (parseFloat(o.preco) > 0 ? ' +' + reais(o.preco) : '')).join('\n') + '\n'; });
+    // exemplo montado com as opcoes de verdade: uma do 1o grupo (ou do obrigatorio) e, se der, 2x de outro grupo
     const ex = []; const exNomes = [];
-    gs.forEach((g, gi) => {
-      const max = parseInt(g.qtd, 10) || 0; const idx = m.findIndex((x) => x.gi === gi) + 1;
-      if (!idx) return;
-      if (g.obrigatorio || ex.length === 0) {
-        const vezes = !g.obrigatorio && (max === 0 || max >= 2) ? 2 : 1;
-        for (let v = 0; v < vezes; v++) ex.push(idx);
-        exNomes.push((vezes > 1 ? vezes + 'x ' : '') + g.opcoes[0].nome);
-      }
-    });
+    const g0 = gs.findIndex((g) => g.obrigatorio) >= 0 ? gs.findIndex((g) => g.obrigatorio) : 0;
+    ex.push(LETRAS[g0] + '1'); exNomes.push(gs[g0].opcoes[0].nome);
+    const g1 = gs.findIndex((g, gi) => gi !== g0 && ((parseInt(g.qtd, 10) || 0) === 0 || (parseInt(g.qtd, 10) || 0) >= 2));
+    if (g1 >= 0) { ex.push(LETRAS[g1] + '1', LETRAS[g1] + '1'); exNomes.push('2x ' + gs[g1].opcoes[0].nome); }
+    else if ((parseInt(gs[g0].qtd, 10) || 0) !== 1 && gs[g0].opcoes[1]) { ex.push(LETRAS[g0] + '2'); exNomes.push(gs[g0].opcoes[1].nome); }
     const temObrig = gs.some((g) => g.obrigatorio);
-    txt += '\n✍️ Responda *numa mensagem só* com os números separados por espaço. Pra pedir 2 do mesmo, repita o número.';
-    if (ex.length) txt += '\nEx: *' + ex.join(' ') + '* = ' + exNomes.join(' e ');
-    txt += '\n📝 Observação vai junto: *' + (ex.length ? ex.join(' ') + ' ' : '') + 'obs sem cebola*';
+    txt += '\n✍️ Responda *numa mensagem só* com os códigos separados por *vírgula*. Pra pedir 2 do mesmo, repita o código.';
+    txt += '\nEx: *' + ex.join(', ') + '* = ' + exNomes.join(' e ');
+    txt += '\n📝 Observação vai junto: *' + ex[0] + ', obs sem cebola*';
     if (!temObrig) txt += '\nNão quer nenhum? Responda 0️⃣.';
     return txt;
   }
@@ -368,21 +364,23 @@ module.exports = function instalarAtendente(ctx) {
     let t = String(texto || '').trim(); let obs = '';
     const mo = t.match(/\bobs\b[:.\-\s]*([\s\S]*)$/i);
     if (mo) { obs = mo[1].trim(); t = t.slice(0, mo.index); }
-    const nums = (t.match(/\d+/g) || []).map((x) => parseInt(x, 10));
-    const sobra = (' ' + t.replace(/\d+/g, ' ').replace(/[,;+]/g, ' ') + ' ').replace(/\s(e|mais|com)\s/gi, ' ').replace(/\s+/g, ' ').trim();
-    if (!obs && /[a-zà-ú]{3,}/i.test(sobra)) obs = sobra; // "1 5 sem cebola" -> obs
-    const m = mapaAdic(gs);
-    if (!nums.length && !obs) return { erro: 'Responda com os números das opções 😉 (a lista está na mensagem acima).' };
-    const escolhidos = nums.filter((x) => x !== 0);
-    const fora = escolhidos.filter((x) => !m[x - 1]);
-    if (fora.length) return { erro: 'O número ' + fora[0] + ' não está na lista 😅 Responda de novo.' };
+    const pares = [];
+    let resto = t.replace(/\b([a-z])\s?(\d{1,2})\b/gi, (m0, L, d) => { pares.push({ gi: LETRAS.indexOf(L.toUpperCase()), oi: parseInt(d, 10) - 1, cod: L.toUpperCase() + d }); return ' '; });
+    // so um grupo: aceita numero puro tambem ("1 2")
+    if (gs.length === 1) resto = resto.replace(/\b(\d{1,2})\b/g, (m0, d) => { if (d !== '0') pares.push({ gi: 0, oi: parseInt(d, 10) - 1, cod: 'A' + d }); return ' '; });
+    const zero = /(^|\s)0(\s|$)/.test(resto); resto = resto.replace(/(^|\s)0(?=\s|$)/g, ' ');
+    const sobra = (' ' + resto.replace(/[,;+]/g, ' ') + ' ').replace(/\s(e|mais|com)\s/gi, ' ').replace(/\s+/g, ' ').trim();
+    if (!obs && /[a-zà-ú]{3,}/i.test(sobra)) obs = sobra; // "A1 sem cebola" -> obs
+    if (!pares.length && !zero && !obs) return { erro: 'Responda com os códigos das opções, ex: *A1* 😉 (a lista está na mensagem acima).' };
+    const fora = pares.find((x) => x.gi < 0 || !gs[x.gi] || !gs[x.gi].opcoes[x.oi]);
+    if (fora) return { erro: 'O código *' + fora.cod + '* não está na lista 😅 Responda de novo.' };
     const cont = gs.map(() => ({}));
-    escolhidos.forEach((x) => { const it = m[x - 1]; cont[it.gi][it.oi] = (cont[it.gi][it.oi] || 0) + 1; });
+    pares.forEach((x) => { cont[x.gi][x.oi] = (cont[x.gi][x.oi] || 0) + 1; });
     for (let gi = 0; gi < gs.length; gi++) {
       const g = gs[gi]; const max = parseInt(g.qtd, 10) || 0;
       const tot = Object.values(cont[gi]).reduce((a, b) => a + b, 0);
-      if (g.obrigatorio && tot === 0) return { erro: 'Faltou escolher em *' + String(g.nome).toUpperCase() + '* (obrigatório) 😉 Responda de novo com todos os números.' };
-      if (max > 0 && tot > max) return { erro: 'Em *' + String(g.nome).toUpperCase() + '* dá pra escolher até ' + max + ' 😉 Responda de novo.' };
+      if (g.obrigatorio && tot === 0) return { erro: 'Faltou escolher em *' + LETRAS[gi] + ') ' + String(g.nome).toUpperCase() + '* (obrigatório) 😉 Responda de novo com todos os códigos.' };
+      if (max > 0 && tot > max) return { erro: 'Em *' + LETRAS[gi] + ') ' + String(g.nome).toUpperCase() + '* dá pra escolher até ' + max + ' 😉 Responda de novo.' };
     }
     let extra = 0; const ad = [];
     gs.forEach((g, gi) => Object.keys(cont[gi]).map(Number).sort((a, b) => a - b).forEach((oi) => {
