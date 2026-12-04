@@ -110,15 +110,27 @@ module.exports = function instalarAtendente(ctx) {
   app.get('/atendente/conversas', async (req, res) => {
     try {
       await pronto; const u = await lojaDoToken(req, res); if (!u) return;
-      const r = await pool.query("SELECT telefone, estado->>'etapa' AS etapa, estado->>'nome' AS nome, pausado_ate, motivo_pausa, atualizado_em FROM atend_sessao WHERE loja_id=$1 AND (atualizado_em > $2 OR pausado_ate > $3) ORDER BY atualizado_em DESC LIMIT 20", [u.id, Date.now() - EXPIRA_MS, Date.now()]);
+      const r = await pool.query("SELECT telefone, estado->>'etapa' AS etapa, estado->>'nome' AS nome, estado, pausado_ate, motivo_pausa, atualizado_em FROM atend_sessao WHERE loja_id=$1 AND (atualizado_em > $2 OR pausado_ate > $3) ORDER BY atualizado_em DESC LIMIT 20", [u.id, Date.now() - EXPIRA_MS, Date.now()]);
       const agora = Date.now();
       res.json(r.rows.map((x) => ({
         telefone: x.telefone, nome: x.nome || null, etapa: x.etapa,
         pausado: (parseInt(x.pausado_ate, 10) || 0) > agora, pediu_atendente: x.motivo_pausa === 'pediu_atendente' && (parseInt(x.pausado_ate, 10) || 0) > agora,
-        motivo: x.motivo_pausa || null
+        motivo: x.motivo_pausa || null, rascunho: rascunhoDe(x.estado)
       })).filter((x) => (x.etapa && x.etapa !== 'fim' && !x.pausado) || (x.pausado && x.motivo !== 'pedido_feito')));
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
+  // O que o robo ja montou com o cliente (pra aba no "Novo pedido" da loja ir se preenchendo)
+  function rascunhoDe(est) {
+    if (typeof est === 'string') { try { est = JSON.parse(est); } catch (e) { est = {}; } }
+    est = est || {}; const e = est.end || {};
+    const comp = [e.complemento, e.bloco ? 'Bloco ' + e.bloco : '', e.apto ? 'Apto ' + e.apto : ''].filter(Boolean).join(' ');
+    return {
+      nome: est.nome || '', etapa: est.etapa || '',
+      itens: (est.carrinho || []).map((i) => ({ id: i.id || null, nome: i.nome, preco: parseFloat(i.preco) || 0, adicionais: i.adicionais || [], obs: i.obs || '' })),
+      end: (e.rua || e.lat) ? { rua: e.rua || '', numero: e.numero || '', complemento: comp, bairro: e.bairro || '', cidade: e.cidade || '', ref: e.ref || '', lat: e.lat || null, lng: e.lng || null } : null,
+      km: est.km || null, tele: est.tele || est.teleBase || null, pag: est.pag || null, troco: est.troco || null
+    };
+  }
   app.post('/atendente/assumir', async (req, res) => {
     try {
       await pronto; const u = await lojaDoToken(req, res); if (!u) return;
