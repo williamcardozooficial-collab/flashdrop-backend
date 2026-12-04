@@ -169,6 +169,7 @@ module.exports = function instalarCobrancaPix(ctx) {
   }
   function valorPadrao(o) {
     if (o.cobpix_valor !== null && o.cobpix_valor !== undefined && o.cobpix_valor !== '') return r2(o.cobpix_valor);
+    if (o.so_cardapio) return r2((parseFloat(o.valor_pedido) || 0) + (parseFloat(o.so_cardapio_frete) || 0));
     if (o.plataforma === 'cardapio') return r2((parseFloat(o.valor_pedido) || 0) + (parseFloat(o.valor_total) || 0));
     let soma = 0; (String(o.obs_coleta || '').match(/\(R\$([\d.]+)\)/g) || []).forEach((p) => { soma += parseFloat(p.replace('(R$', '').replace(')', '')) || 0; });
     if (!soma) soma = parseFloat(o.valor_pedido) || 0;
@@ -209,7 +210,9 @@ module.exports = function instalarCobrancaPix(ctx) {
     await pronto;
     const op = opcoes || {};
     if (!order) throw new Error('Pedido não encontrado.');
-    if (order.tipo_pagamento === 'ifood' || order.rota_id || order.so_cardapio) throw new Error('A confirmação não vale para pedido do iFood ou da rota.');
+    if (order.tipo_pagamento === 'ifood' || order.rota_id) throw new Error('A confirmação não vale para pedido do iFood ou da rota.');
+    // Cardapio fora do horario: so depois que a loja sabe o valor da entrega (aceito e com a tele definida)
+    if (order.so_cardapio && (!order.so_cardapio_aceito_em || order.so_cardapio_frete === null || order.so_cardapio_frete === undefined)) throw new Error('Informe primeiro o valor da entrega deste pedido.');
     if (!order.telefone_cliente) throw new Error('Este pedido não tem o WhatsApp do cliente.');
     if (['cancelado', 'entregue', 'retornado'].indexOf(order.status) !== -1) throw new Error('Este pedido já foi finalizado.');
     const lr = await pool.query('SELECT ' + COLS + " FROM users WHERE username=$1 AND role='loja'", [order.loja_user]);

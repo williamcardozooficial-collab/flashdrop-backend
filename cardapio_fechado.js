@@ -194,6 +194,57 @@ module.exports = function instalarCardapioFechado(ctx) {
     console.log('[CARDAPIO_FECHADO] Pedido #' + id + ' aceito por ' + lj.username + ' (taxa ' + fmtR(taxa) + ')');
     res.json({ ok: true, taxa, pedido });
   }));
+  // "Novo pedido" da loja com a Flash Drop fechada: a propria loja monta o pedido (entrega dela, nunca vai pros motoboys
+  // da plataforma). Ja entra aceito/em preparo, com a mesma taxa do cardapio fora do horario debitada do saldo.
+  // A tele (por km da plataforma ou digitada pela loja) fica so no pedido. Com o Premium ligado manda a confirmacao.
+  app.post('/cardapio-fechado/novo-pedido', h(async (req, res) => {
+    const lj = lojaDoToken(req); const d = req.body || {};
+    const m = await modoAgora();
+    if (!m.modo) throw erro('O Novo pedido da entrega da loja só funciona com a Flash Drop fechada.', 409);
+    const tipo = String(d.tipo_pagamento || '');
+    if (!tipo || tipo === 'ifood') throw erro('Escolha a forma de pagamento (iFood não vale aqui).');
+    const nome = String(sanitize(d.nome_cliente) || '').trim(), tel = String(d.telefone_cliente || '').trim();
+    if (!nome) throw erro('Informe o nome do cliente.');
+    if (!String(d.endereco_entrega || '').trim()) throw erro('Informe o endereço de entrega.');
+    const frete = parseFloat(String(d.frete === undefined || d.frete === null ? '' : d.frete).replace(',', '.'));
+    if (isNaN(frete) || frete < 0 || frete > 500) throw erro('Informe o valor da entrega (de R$ 0,00 a R$ 500,00).');
+    const num = (v) => (v !== undefined && v !== null && v !== '' && !isNaN(parseFloat(v))) ? parseFloat(v) : null;
+    const bloq = await Promise.resolve(saldoBloqueadoLoja(lj.username)).then((v) => parseFloat(v) || 0).catch(() => 0);
+    const cli = await pool.connect(); let pedido; const taxa = m.taxa;
+    try {
+      await cli.query('BEGIN');
+      const ur = await cli.query("SELECT id, username, name, phone, credit FROM users WHERE id=$1 AND role='loja' FOR UPDATE", [lj.id]); const loja = ur.rows[0];
+      if (!loja) throw erro('Loja não encontrada.', 404);
+      const disponivel = r2((parseFloat(loja.credit) || 0) - bloq);
+      if (disponivel < taxa) throw erro('Saldo insuficiente: a taxa é ' + fmtR(taxa) + '. Recarregue seu saldo.', 402, { sem_saldo: true, taxa, faltante: r2(taxa - disponivel) });
+      const ins = await cli.query(
+        `INSERT INTO orders (loja_user, loja_name, plataforma, endereco_coleta, bairro_coleta, complemento_coleta, endereco_entrega, bairro_destino, complemento_entrega, nome_cliente, telefone_cliente, cod_pedido,
+           cobrar_cliente, tipo_pagamento, valor_pedido, valor_total, valor_motoboy, comissao, distancia, status, launch_at, telefone_loja, obs_coleta, obs_entrega_loja, coleta_lat, coleta_lng, entrega_lat, entrega_lng,
+           so_cardapio, so_cardapio_taxa, so_cardapio_frete, so_cardapio_retirada, so_cardapio_frete_loja, so_cardapio_aceito_em, t_em_preparo)
+         VALUES ($1,$2,'cardapio_aceito',$3,$4,$5,$6,$7,$8,$9,$10,$11,'nao',$12,$13,0,0,0,$14,'em_preparo',0,$15,$16,NULL,$17,$18,$19,$20,true,$21,$22,false,false,NOW(),NOW()) RETURNING *`,
+        [loja.username, loja.name, d.endereco_coleta || null, d.bairro_coleta || null, d.complemento_coleta || null, sanitize(d.endereco_entrega), d.bairro_destino || null, sanitize(d.complemento_entrega) || null,
+          nome, tel || null, d.cod_pedido || null, tipo, r2(d.valor_pedido), num(d.distancia), loja.phone || null, d.obs_coleta || null,
+          num(d.coleta_lat), num(d.coleta_lng), num(d.entrega_lat), num(d.entrega_lng), taxa, r2(frete)]
+      );
+      pedido = ins.rows[0];
+      if (taxa > 0) {
+        await cli.query('UPDATE users SET credit = credit - $1 WHERE id=$2', [taxa, loja.id]);
+        const desc = 'Taxa pedido da loja fora do horário – Pedido #' + pedido.id + ' – ' + fmtR(taxa);
+        await cli.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao, order_id) VALUES ($1,$2,$3,$4,$5)', [loja.id, 'taxa_cardapio_fechado', taxa, desc, pedido.id]);
+        await cli.query('UPDATE platform_wallet SET balance = balance + $1, total_ganho = total_ganho + $1, updated_at=NOW() WHERE id=1', [taxa]);
+        await cli.query('INSERT INTO platform_events (tipo, valor, descricao, order_id) VALUES ($1,$2,$3,$4)', ['receita_cardapio_fechado', taxa, desc + ' (' + (loja.name || loja.username) + ')', pedido.id]);
+      }
+      await cli.query('COMMIT');
+    } catch (e) { try { await cli.query('ROLLBACK'); } catch (e2) {} throw e; }
+    finally { cli.release(); }
+    console.log('[CARDAPIO_FECHADO] Novo pedido da loja #' + pedido.id + ' por ' + lj.username + ' (taxa ' + fmtR(taxa) + ')');
+    let confirmacao = null;
+    if (d.enviar_confirmacao && ctx.confirmarWhatsapp) {
+      try { confirmacao = await ctx.confirmarWhatsapp(pedido, { valor: d.valor_cobrar }); }
+      catch (eC) { confirmacao = { ok: false, error: eC.message }; }
+    }
+    res.json({ ok: true, taxa, pedido, confirmacao });
+  }));
   // "Sem valor de entrega": depois de aceitar (ja vendo o endereco) a loja informa o valor deste pedido. Pode corrigir ate entregar.
   app.post('/cardapio-fechado/:id/frete', h(async (req, res) => {
     const lj = lojaDoToken(req); const id = parseInt(req.params.id) || 0;
