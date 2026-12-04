@@ -42,15 +42,16 @@ module.exports = function instalarAgendamento(ctx) {
     const r = await pool.query("SELECT id, username, agend_ativo, preparo_min, loja_horarios_semana FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(ref || '')]);
     return r.rows[0] || null;
   }
-  // Maior prazo do carrinho: o da loja, ou o do produto se ele tiver um proprio
+  // Precisa agendar? Loja com "todos os produtos precisam de agendamento", ou algum produto do carrinho com antecedencia
+  // propria (produto sem antecedencia = produto normal; os que ja existiam ficam assim). Prazo = o maior.
   async function prazoCarrinho(loja, idsProdutos) {
-    let p = parseInt(loja.preparo_min, 10) || 0;
+    let p = loja.agend_ativo ? (parseInt(loja.preparo_min, 10) || 0) : -1;
     const ids = (idsProdutos || []).map((x) => parseInt(x, 10)).filter((x) => x > 0);
     if (ids.length) {
       const r = await pool.query('SELECT MAX(preparo_min) m FROM produtos WHERE loja_id=$1 AND id = ANY($2::int[]) AND preparo_min IS NOT NULL', [loja.id, ids]);
-      const m = parseInt(r.rows[0] && r.rows[0].m, 10); if (m > p) p = m;
+      const m = parseInt(r.rows[0] && r.rows[0].m, 10); if (!isNaN(m) && m > p) p = m;
     }
-    return p;
+    return p; // -1 = nao precisa agendar
   }
 
   // ---------- publico (cardapio) ----------
@@ -61,7 +62,7 @@ module.exports = function instalarAgendamento(ctx) {
     const pr = await pool.query('SELECT id, preparo_min FROM produtos WHERE loja_id=$1 AND preparo_min IS NOT NULL', [l.id]);
     const prods = {}; pr.rows.forEach((x) => { prods[x.id] = parseInt(x.preparo_min, 10) || 0; });
     const sch = horarios(l);
-    res.json({ ativo: !!l.agend_ativo && temHorario(sch), preparo_min: parseInt(l.preparo_min, 10) || 0, horarios: sch, produtos: prods, agora: Date.now(), max_dias: MAX_DIAS });
+    res.json({ ativo: !!l.agend_ativo && temHorario(sch), tem_horario: temHorario(sch), preparo_min: parseInt(l.preparo_min, 10) || 0, horarios: sch, produtos: prods, agora: Date.now(), max_dias: MAX_DIAS });
   }));
 
   // ---------- loja ----------
@@ -77,6 +78,7 @@ module.exports = function instalarAgendamento(ctx) {
   app.post('/agendamento/produto/:id', h(async (req, res) => {
     await pronto; const lj = lojaDoToken(req); const v = (req.body || {}).preparo_min;
     const min = v === null || v === '' || v === undefined ? null : Math.max(0, Math.min(MAX_DIAS * 1440, parseInt(v, 10) || 0));
+    if (min !== null) { const l = await lojaPor(lj.id); if (!temHorario(horarios(l))) throw erro('Pra produto com agendamento, cadastre antes os dias e horários da loja (Horário automático).'); }
     const r = await pool.query('UPDATE produtos SET preparo_min=$3 WHERE id=$1 AND loja_id=$2 RETURNING id, preparo_min', [parseInt(req.params.id, 10) || 0, lj.id, min]);
     if (!r.rows.length) throw erro('Produto não encontrado.', 404);
     res.json({ ok: true, preparo_min: r.rows[0].preparo_min });
@@ -90,10 +92,11 @@ module.exports = function instalarAgendamento(ctx) {
     if (d.plataforma !== 'cardapio' || !d.loja_user) return false;
     try {
       await pronto;
-      const l = await lojaPor(d.loja_user); if (!l || !l.agend_ativo || !temHorario(horarios(l))) return false;
-      const quando = parseInt(d.agendado_para, 10) || 0;
-      if (!quando) { res.status(400).json({ error: 'Esta loja trabalha com agendamento: escolha o dia e o horário de entrega.', agendamento: true }); return true; }
+      const l = await lojaPor(d.loja_user); if (!l || !temHorario(horarios(l))) return false;
       const prazo = await prazoCarrinho(l, d.produtos_ids);
+      if (prazo < 0) return false; // nada no carrinho precisa de agendamento
+      const quando = parseInt(d.agendado_para, 10) || 0;
+      if (!quando) { res.status(400).json({ error: 'Esse pedido precisa de agendamento: escolha o dia e o horário de entrega.', agendamento: true }); return true; }
       const minimo = Date.now() + prazo * 60000 - TOLERANCIA_MS;
       if (quando < minimo) { res.status(400).json({ error: 'Esse horário é cedo demais: a loja precisa de pelo menos ' + textoPrazo(prazo) + ' pra preparar. Escolha outro horário.', agendamento: true }); return true; }
       if (quando > Date.now() + MAX_DIAS * 86400000) { res.status(400).json({ error: 'Escolha uma data mais próxima.', agendamento: true }); return true; }
