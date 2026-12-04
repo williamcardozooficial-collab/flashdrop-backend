@@ -237,14 +237,25 @@ module.exports = function instalarAtendente(ctx) {
     if (!v) console.error('[ATENDENTE] loja ' + loja.username + ' sem coordenada e sem endereço localizável: tele vai pelo mínimo');
     cacheCoordLoja.set(loja.id, { v, em: Date.now() }); return v;
   }
-  function kmReta(la1, lo1, la2, lo2) { const R = 6371, rad = Math.PI / 180; const a = Math.sin((la2 - la1) * rad / 2) ** 2 + Math.cos(la1 * rad) * Math.cos(la2 * rad) * Math.sin((lo2 - lo1) * rad / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(a)); }
-  // km de moto da loja ate o cliente (rota; se a rota falhar, linha reta x 1,3)
+  // km de moto da loja ate o cliente: SEMPRE pela rota (estrada), nunca linha reta. Sem rota -> km null
   async function kmEntrega(loja, est) {
     const L = await coordLoja(loja); const la = parseFloat(est.end && est.end.lat), lo = parseFloat(est.end && est.end.lng);
-    if (!L || !isFinite(la) || !isFinite(lo)) { console.error('[ATENDENTE] tele sem km (loja ' + loja.username + (L ? '' : ' sem coordenada') + (isFinite(la) ? '' : ', cliente sem coordenada') + ')'); return { km: 0, L }; }
+    if (!L || !isFinite(la) || !isFinite(lo)) { console.error('[ATENDENTE] tele sem km (loja ' + loja.username + (L ? '' : ' sem coordenada') + (isFinite(la) ? '' : ', cliente sem coordenada') + ')'); return { km: null, L }; }
+    est.coordLoja = L;
     let km = await kmRota(L.lat, L.lng, la, lo);
-    if (km === null) km = kmReta(L.lat, L.lng, la, lo) * 1.3;
-    est.coordLoja = L; return { km: Math.round(km * 10) / 10, L };
+    if (km === null) { await new Promise((r) => setTimeout(r, 1500)); km = await kmRota(L.lat, L.lng, la, lo); }
+    if (km === null) km = await kmGoogle(L.lat, L.lng, la, lo);
+    if (km === null) console.error('[ATENDENTE] rota não calculada (loja ' + loja.username + ')');
+    return { km: km === null ? null : Math.round(km * 10) / 10, L };
+  }
+  async function kmGoogle(la1, lo1, la2, lo2) {
+    const key = process.env.GOOGLE_MAPS_KEY; if (!key) return null;
+    try {
+      const r = await axios.get('https://maps.googleapis.com/maps/api/directions/json', { params: { origin: la1 + ',' + lo1, destination: la2 + ',' + lo2, mode: 'driving', key }, timeout: 10000 });
+      const l = r.data && r.data.routes && r.data.routes[0] && r.data.routes[0].legs && r.data.routes[0].legs[0];
+      if (l && l.distance && l.distance.value) return l.distance.value / 1000;
+    } catch (e) {}
+    return null;
   }
   async function kmRota(la1, lo1, la2, lo2) {
     try {
@@ -335,6 +346,7 @@ module.exports = function instalarAtendente(ctx) {
     const msg = { tipo: b.tipo || 'chat', texto: String(b.texto || '').trim(), lat: parseFloat(b.lat), lng: parseFloat(b.lng), nomeContato: b.nomeContato || '' };
     try { await passo(loja, tel, est, msg, saida, (m) => { pausar = m; }); }
     catch (e) { console.error('[ATENDENTE] passo:', e.message); saida.length = 0; saida.push({ texto: 'Ops, tive um probleminha aqui 😕 Vou chamar um atendente da loja pra te ajudar.' }); pausar = 'erro'; }
+    if (est.chamarAtendente) { delete est.chamarAtendente; if (!pausar) pausar = 'atendente'; }
     // Teto por conversa sem pedido
     if (!pausar && !st.em_teste && cobradas + saida.length > TETO_SEM_PEDIDO && est.etapa !== 'fim') {
       saida.length = 0; saida.push({ texto: 'Vou chamar um atendente da loja pra continuar com você 😉 Aguarde um pouquinho.' }); pausar = 'teto';
@@ -611,12 +623,15 @@ module.exports = function instalarAtendente(ctx) {
     if (est.fechado) {
       // Pedido do cardapio fechado: pagamento combinado com a loja; tele por km (ou a loja informa, se ela marcou "sem valor")
       est.pag = null;
-      est.km = (await kmEntrega(loja, est)).km;
-      est.semValorEntrega = loja.loja_entrega_modo === 'sem_valor';
+      const kmF = (await kmEntrega(loja, est)).km;
+      est.km = kmF || 0;
+      est.semValorEntrega = loja.loja_entrega_modo === 'sem_valor' || kmF === null; // sem rota: a loja informa a entrega
       est.teleBase = est.semValorEntrega ? 0 : await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: 'dinheiro' });
       est.etapa = 'pag'; diz(await msgPag(loja, est)); return;
     }
-    est.km = (await kmEntrega(loja, est)).km;
+    const kmA = (await kmEntrega(loja, est)).km;
+    if (kmA === null) { diz('😕 Não consegui calcular a entrega até esse endereço agora. Já chamei um atendente da loja pra te ajudar!'); est.etapa = 'fim'; est.chamarAtendente = true; return; }
+    est.km = kmA;
     est.teleBase = await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: 'dinheiro' });
     est.etapa = 'pag'; diz(await msgPag(loja, est));
   }
