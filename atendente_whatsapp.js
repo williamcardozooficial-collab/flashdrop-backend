@@ -350,7 +350,7 @@ module.exports = function instalarAtendente(ctx) {
     txt += '\n✍️ Responda *numa mensagem só* com os números separados por espaço. Pra pedir 2 do mesmo, repita o número.';
     if (ex.length) txt += '\nEx: *' + ex.join(' ') + '* = ' + exNomes.join(' e ');
     txt += '\n📝 Observação vai junto: *' + (ex.length ? ex.join(' ') + ' ' : '') + 'obs sem cebola*';
-    if (!temObrig) txt += '\nNão quer nenhum? Responda *0*.';
+    if (!temObrig) txt += '\nNão quer nenhum? Responda 0️⃣.';
     return txt;
   }
   function lerAdic(p, gs, texto) {
@@ -514,7 +514,7 @@ module.exports = function instalarAtendente(ctx) {
         est.atual = { id: p.id, gi: 0, escolhas: [] };
         const gs = varsDe(p);
         if (gs.length) { est.etapa = 'adic'; diz(msgAdic(p, gs)); return; }
-        est.etapa = 'obs'; diz('*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n\nAlguma observação? (ex: sem cebola)\nEscreva aqui ou responda *0* pra pular.'); return;
+        est.etapa = 'obs'; diz('*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n\nAlguma observação? (ex: sem cebola)\nEscreva aqui ou responda 0️⃣ pra pular.'); return;
       }
       case 'adic': {
         const p = await produto(loja, est.atual && est.atual.id); if (!p) return irCats(loja, est, diz);
@@ -528,7 +528,7 @@ module.exports = function instalarAtendente(ctx) {
       }
       case 'var': {
         const p = await produto(loja, est.atual && est.atual.id); if (!p) return irCats(loja, est, diz);
-        const gs = varsDe(p); const g = gs[est.atual.gi]; if (!g) { est.etapa = 'obs'; diz('Alguma observação? Escreva aqui ou responda *0* pra pular.'); return; }
+        const gs = varsDe(p); const g = gs[est.atual.gi]; if (!g) { est.etapa = 'obs'; diz('Alguma observação? Escreva aqui ou responda 0️⃣ pra pular.'); return; }
         const max = parseInt(g.qtd, 10) || 0;
         let esc = nums(t).filter((k) => k !== 0);
         const pulou = /^\s*0\s*$/.test(t);
@@ -540,7 +540,7 @@ module.exports = function instalarAtendente(ctx) {
         est.atual.escolhas[est.atual.gi] = esc.map((k) => k - 1);
         est.atual.gi++;
         if (gs[est.atual.gi]) { diz(msgGrupo(p, gs[est.atual.gi])); return; }
-        est.etapa = 'obs'; diz('Alguma observação? (ex: sem cebola)\nEscreva aqui ou responda *0* pra pular.'); return;
+        est.etapa = 'obs'; diz('Alguma observação? (ex: sem cebola)\nEscreva aqui ou responda 0️⃣ pra pular.'); return;
       }
       case 'obs': {
         const p = await produto(loja, est.atual && est.atual.id); if (!p) return irCats(loja, est, diz);
@@ -565,7 +565,7 @@ module.exports = function instalarAtendente(ctx) {
         est.atual = { id: p.id, gi: 0, escolhas: [] };
         const gs = varsDe(p);
         if (gs.length) { est.etapa = 'adic'; diz(msgAdic(p, gs)); return; }
-        est.etapa = 'obs'; diz('*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n\nAlguma observação?\nEscreva aqui ou responda *0* pra pular.'); return;
+        est.etapa = 'obs'; diz('*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n\nAlguma observação?\nEscreva aqui ou responda 0️⃣ pra pular.'); return;
       }
       case 'remover':
         if (x && est.carrinho[x - 1]) { const r = est.carrinho.splice(x - 1, 1)[0]; diz('🗑️ Removido: ' + r.nome); }
@@ -648,7 +648,7 @@ module.exports = function instalarAtendente(ctx) {
         if (!f) { naoEntendi(); diz(await msgPag(loja, est)); return; }
         if (f.indisponivel) { diz('Essa forma não está disponível agora 😕 Escolha outra.'); diz(await msgPag(loja, est)); return; }
         est.pag = f.id;
-        if (f.id === 'dinheiro') { est.etapa = 'troco'; diz('💵 Vai precisar de troco? Responda *pra quanto* (ex: 100) ou *0* se não precisa.\n\n' + AVISO_PAG.dinheiro); return; }
+        if (f.id === 'dinheiro') { est.etapa = 'troco'; diz('💵 Vai precisar de troco? Responda *pra quanto* (ex: 100) ou 0️⃣ se não precisa.\n\n' + AVISO_PAG.dinheiro); return; }
         return irResumo(loja, est, diz);
       }
       case 'troco': {
@@ -678,7 +678,7 @@ module.exports = function instalarAtendente(ctx) {
     if (rv.bairro) est.end.bairro = est.end.bairro || rv.bairro;
     if (rv.cidade) est.end.cidade = rv.cidade;
     est.etapa = 'loc_numero';
-    diz('📍 Localização recebida! ' + (est.end.rua ? '(' + est.end.rua + (est.end.bairro ? ' – ' + est.end.bairro : '') + ')' : '') + '\n\nConfirma o *número* da casa/prédio:' + (est.end.numero ? ' (responda *0* se é ' + est.end.numero + ')' : ''));
+    diz('📍 Localização recebida! ' + (est.end.rua ? '(' + est.end.rua + (est.end.bairro ? ' – ' + est.end.bairro : '') + ')' : '') + '\n\nConfirma o *número* da casa/prédio:' + (est.end.numero ? ' (responda 0️⃣ se é ' + est.end.numero + ')' : ''));
   }
   // Sugestao antes de finalizar (a loja liga e escolhe a categoria/produtos): oferece uma vez por pedido,
   // e nao oferece se o cliente ja pegou algo daquela categoria/daqueles produtos
@@ -714,7 +714,7 @@ module.exports = function instalarAtendente(ctx) {
   function depoisTipo(loja, est, diz) {
     const e = est.end; e.complemento = e.tipo === 'apto' ? [e.bloco ? 'Bloco ' + e.bloco : '', e.apto ? 'Apto ' + e.apto : ''].filter(Boolean).join(' ') : '';
     if (e.porLocalizacao) return irPagamento(loja, est, diz);
-    est.etapa = 'ref'; diz('Algum *ponto de referência*? Escreva aqui ou responda *0* pra pular.');
+    est.etapa = 'ref'; diz('Algum *ponto de referência*? Escreva aqui ou responda 0️⃣ pra pular.');
   }
   async function msgPag(loja, est) {
     const total = totalItens(est.carrinho) + (est.teleBase || 0);
