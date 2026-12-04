@@ -420,7 +420,7 @@ module.exports = function instalarAtendente(ctx) {
     await pool.query('UPDATE atend_sessao SET estado=$3, atualizado_em=$4 WHERE loja_id=$1 AND telefone=$2', [lr.rows[0].id, tel, JSON.stringify({ etapa: 'fim', nome: est.nome || null }), agora]);
     return TXT_CANCELADO;
   }
-  app.locals.atendCancelar = cancelarSeEmPedido;
+  // (SAIR ficou so pra parar as mensagens automaticas; no pedido, so CANCELAR)
   async function processar(b) {
     const tel = telBR(b.phone); if (tel.length < 8) return [];
     const loja = await dadosLoja(b.lojaId); if (!loja || !loja.atend_ativo || !loja.loja_online) return [];
@@ -436,12 +436,21 @@ module.exports = function instalarAtendente(ctx) {
     const saida = []; let pausar = null;
     const msg = { tipo: b.tipo || 'chat', texto: String(b.texto || '').trim(), lat: parseFloat(b.lat), lng: parseFloat(b.lng), nomeContato: b.nomeContato || '' };
     const ETAPAS_FORA = ['novo', 'menu', 'fim'];
-    if (/^\s*\*?\s*(cancelar|cancela|sair)\s*\*?\s*[.!]*\s*$/i.test(msg.texto) && ETAPAS_FORA.indexOf(est.etapa) === -1) {
+    const chamaAtend = /^\s*[#*]+\s*$/.test(msg.texto);
+    if (chamaAtend) {
+      // Cliente mandou # : chama a loja (alerta na tela)
+      saida.push({ texto: '🙋 Pronto! Chamei um atendente da loja pra falar com você. Aguarde um pouquinho 😉' }); pausar = 'atendente';
+    } else
+    if (/^\s*\*?\s*(cancelar|cancela)\s*\*?\s*[.!]*\s*$/i.test(msg.texto) && ETAPAS_FORA.indexOf(est.etapa) === -1) {
       saida.push({ texto: TXT_CANCELADO }); est = { etapa: 'fim', nome: est.nome || null };
     } else
     try { await passo(loja, tel, est, msg, saida, (m) => { pausar = m; }); }
     catch (e) { console.error('[ATENDENTE] passo:', e.message); saida.length = 0; saida.push({ texto: 'Ops, tive um probleminha aqui 😕 Vou chamar um atendente da loja pra te ajudar.' }); pausar = 'erro'; }
     if (est.chamarAtendente) { delete est.chamarAtendente; if (!pausar) pausar = 'atendente'; }
+    if (!pausar && est.etapa !== 'fim' && saida.length) {
+      let k = saida.length - 1; while (k >= 0 && (saida[k].qr || saida[k].loc)) k--;
+      if (k >= 0 && !/Falar com atendente/.test(saida[k].texto)) saida[k].texto += '\n\n_🙋 Falar com atendente: envie_ *#*';
+    }
     // Teto por conversa sem pedido
     if (!pausar && !st.em_teste && cobradas + saida.length > TETO_SEM_PEDIDO && est.etapa !== 'fim') {
       saida.length = 0; saida.push({ texto: 'Vou chamar um atendente da loja pra continuar com você 😉 Aguarde um pouquinho.' }); pausar = 'teto';
@@ -784,7 +793,7 @@ module.exports = function instalarAtendente(ctx) {
   function depoisTipo(loja, est, diz) {
     const e = est.end; e.complemento = e.tipo === 'apto' ? [e.bloco ? 'Bloco ' + e.bloco : '', e.apto ? 'Apto ' + e.apto : ''].filter(Boolean).join(' ') : '';
     if (e.porLocalizacao) return irPagamento(loja, est, diz);
-    est.etapa = 'ref'; diz('Algum *ponto de referência*? Escreva aqui ou responda 0️⃣ pra pular.');
+    est.etapa = 'ref'; diz('📝 Tem algum *complemento ou ponto de referência*?\n(ex: casa dos fundos, portão verde, perto do mercado)\nEscreva aqui ou responda 0️⃣ pra pular.');
   }
   async function msgPag(loja, est) {
     const total = totalItens(est.carrinho) + (est.teleBase || 0);
@@ -847,7 +856,7 @@ module.exports = function instalarAtendente(ctx) {
     const e = est.end; const el = enderecoLoja(loja);
     const itens = est.carrinho.map((i) => '1x ' + i.nome + (i.adicionais && i.adicionais.length ? ' [' + i.adicionais.join(' | ') + ']' : '') + (i.obs ? ' (obs: ' + i.obs + ')' : '') + ' (R$' + (parseFloat(i.preco) || 0).toFixed(2) + ')').join(' | ');
     const obsPromo = est.desconto > 0 ? ' | 🎉 PROMOÇÃO: ' + (est.promo || 'Promoção') + ' - Desconto R$ ' + est.desconto.toFixed(2) + ' nos produtos (loja arca com o desconto)' : '';
-    const compEnt = [e.complemento, e.ref ? 'Ref.: ' + e.ref : ''].filter(Boolean).join(' - ');
+    const compEnt = [e.complemento, e.ref].filter(Boolean).join(' - ');
     const obsEnt = [est.fechado && est.pag ? '💰 Cliente vai pagar: ' + (NOME_PAG[est.pag] || est.pag).replace(/^\S+\s/, '') + (est.pag === 'pix_direto' ? ' (código Pix mandado pelo robô)' : '') : '', est.pag === 'dinheiro' && est.troco ? 'Troco para ' + reais(est.troco) : '', e.porLocalizacao ? '📍 Localização exata do cliente (mandada pelo WhatsApp, mais certa que o endereço): https://maps.google.com/?q=' + e.lat + ',' + e.lng : '', est.receber && est.receber.tel ? '📞 Receber: ' + est.receber.nome + ' – ' + telTxt(est.receber.tel) + ' (ligar pra esse número)' : '', '🤖 Pedido feito pelo atendente do WhatsApp'].filter(Boolean).join(' | ');
     const corpo = {
       loja_user: loja.username, loja_name: loja.name, endereco_coleta: el.texto, bairro_coleta: el.bairro,
