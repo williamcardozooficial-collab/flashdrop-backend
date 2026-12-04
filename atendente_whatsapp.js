@@ -43,6 +43,10 @@ module.exports = function instalarAtendente(ctx) {
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_teste_ate BIGINT',
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_formas VARCHAR(60) DEFAULT 'dinheiro,cartao,pix'",
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS cobpix_teste_ate BIGINT',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_sug_ativo BOOLEAN DEFAULT false',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_sug_cat VARCHAR(120)',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_sug_prods TEXT',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_sug_texto VARCHAR(200)',
       'ALTER TABLE orders ADD COLUMN IF NOT EXISTS cobpix_enviada BOOLEAN DEFAULT false',
       'ALTER TABLE orders ADD COLUMN IF NOT EXISTS cobpix_valor NUMERIC(10,2)',
       `CREATE TABLE IF NOT EXISTS atend_sessao (id SERIAL PRIMARY KEY, loja_id INTEGER NOT NULL, telefone VARCHAR(20) NOT NULL, chat_id TEXT,
@@ -56,8 +60,11 @@ module.exports = function instalarAtendente(ctx) {
   function estadoLoja(u) {
     const t = parseInt(u.atend_teste_ate, 10) || 0; const agora = Date.now();
     return { ativo: !!u.atend_ativo, em_teste: t > agora, teste_ate: t || null, teste_usado: !!t, dias_teste_restantes: t > agora ? Math.ceil((t - agora) / 86400000) : 0, preco: PRECO_MSG,
-      formas: formasAtend(u), pix_tem_chave: !!(u.cobpix_chave && u.cobpix_nome), preco_pix: PRECO_PIX };
+      formas: formasAtend(u), pix_tem_chave: !!(u.cobpix_chave && u.cobpix_nome), preco_pix: PRECO_PIX,
+      sugestao: { ativo: !!u.atend_sug_ativo, categoria: u.atend_sug_cat || '', produtos: idsSug(u), texto: u.atend_sug_texto || '' } };
   }
+  const TEXTO_SUG = '🥤 Que tal uma bebida pra acompanhar?';
+  function idsSug(u) { return String(u.atend_sug_prods || '').split(',').map((x) => parseInt(x, 10)).filter((x) => x > 0); }
   // Formas que a loja marcou pro robo oferecer: dinheiro, cartao, pix
   function formasAtend(u) {
     const v = u.atend_formas === null || u.atend_formas === undefined ? 'dinheiro,cartao,pix' : String(u.atend_formas);
@@ -65,7 +72,7 @@ module.exports = function instalarAtendente(ctx) {
   }
   async function lojaDoToken(req, res) {
     const lj = tokenDe(req, 'loja'); if (!lj) { res.status(401).json({ error: 'Faça login de novo na loja.' }); return null; }
-    const r = await pool.query("SELECT id, username, atend_ativo, atend_teste_ate, atend_formas, cobpix_chave, cobpix_nome FROM users WHERE id=$1 AND role='loja'", [lj.id]);
+    const r = await pool.query("SELECT id, username, atend_ativo, atend_teste_ate, atend_formas, cobpix_chave, cobpix_nome, atend_sug_ativo, atend_sug_cat, atend_sug_prods, atend_sug_texto FROM users WHERE id=$1 AND role='loja'", [lj.id]);
     if (!r.rows.length) { res.status(404).json({ error: 'Loja não encontrada.' }); return null; }
     return r.rows[0];
   }
@@ -85,10 +92,17 @@ module.exports = function instalarAtendente(ctx) {
         if (!fs.length) return res.status(400).json({ error: 'Deixe pelo menos uma forma de pagamento marcada.' });
         await pool.query('UPDATE users SET atend_formas=$2 WHERE id=$1', [u.id, fs.join(',')]);
       }
+      if (b.sugestao && typeof b.sugestao === 'object') {
+        const sg = b.sugestao;
+        const ids = (Array.isArray(sg.produtos) ? sg.produtos : []).map((x) => parseInt(x, 10)).filter((x) => x > 0).slice(0, 9);
+        const cat = String(sg.categoria || '').slice(0, 120);
+        if (sg.ativo && !cat && !ids.length) return res.status(400).json({ error: 'Escolha a categoria (ou os produtos) pra sugerir.' });
+        await pool.query('UPDATE users SET atend_sug_ativo=$2, atend_sug_cat=$3, atend_sug_prods=$4, atend_sug_texto=$5 WHERE id=$1', [u.id, !!sg.ativo, cat || null, ids.join(',') || null, String(sg.texto || '').trim().slice(0, 200) || null]);
+      }
       let r;
       if (b.ativo !== undefined) {
-        r = await pool.query('UPDATE users SET atend_ativo=$2, atend_teste_ate=CASE WHEN $2 AND atend_teste_ate IS NULL THEN $3::bigint ELSE atend_teste_ate END WHERE id=$1 RETURNING id, username, atend_ativo, atend_teste_ate, atend_formas, cobpix_chave, cobpix_nome', [u.id, !!b.ativo, Date.now() + DIAS_TESTE * 86400000]);
-      } else r = await pool.query('SELECT id, username, atend_ativo, atend_teste_ate, atend_formas, cobpix_chave, cobpix_nome FROM users WHERE id=$1', [u.id]);
+        r = await pool.query('UPDATE users SET atend_ativo=$2, atend_teste_ate=CASE WHEN $2 AND atend_teste_ate IS NULL THEN $3::bigint ELSE atend_teste_ate END WHERE id=$1 RETURNING id, username, atend_ativo, atend_teste_ate, atend_formas, cobpix_chave, cobpix_nome, atend_sug_ativo, atend_sug_cat, atend_sug_prods, atend_sug_texto', [u.id, !!b.ativo, Date.now() + DIAS_TESTE * 86400000]);
+      } else r = await pool.query('SELECT id, username, atend_ativo, atend_teste_ate, atend_formas, cobpix_chave, cobpix_nome, atend_sug_ativo, atend_sug_cat, atend_sug_prods, atend_sug_texto FROM users WHERE id=$1', [u.id]);
       res.json(Object.assign({ ok: true }, estadoLoja(r.rows[0])));
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
@@ -156,7 +170,7 @@ module.exports = function instalarAtendente(ctx) {
 
   // ---------- dados ----------
   async function dadosLoja(lojaRef) {
-    const r = await pool.query("SELECT id, username, name, slug, custom_id, address, lat, lng, credit, loja_online, loja_formas_pagamento, pix_key, pix_nome, cobpix_nome, cobpix_tipo, cobpix_chave, cobpix_teste_ate, atend_ativo, atend_teste_ate, atend_formas, loja_entrega_modo FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
+    const r = await pool.query("SELECT id, username, name, slug, custom_id, address, lat, lng, credit, loja_online, loja_formas_pagamento, pix_key, pix_nome, cobpix_nome, cobpix_tipo, cobpix_chave, cobpix_teste_ate, atend_ativo, atend_teste_ate, atend_formas, atend_sug_ativo, atend_sug_cat, atend_sug_prods, atend_sug_texto, loja_entrega_modo FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
     return r.rows[0] || null;
   }
   async function cardapio(loja) {
@@ -341,7 +355,7 @@ module.exports = function instalarAtendente(ctx) {
 
     switch (est.etapa) {
       case 'novo':
-        est.etapa = 'menu'; est.carrinho = est.carrinho || [];
+        est.etapa = 'menu'; est.carrinho = est.carrinho || []; if (!est.carrinho.length) est.sugFeita = false;
         diz(msgMenu(loja)); return;
       case 'menu':
         if (x === 1) { diz('🛒 Faça seu pedido pelo nosso cardápio virtual:\n' + linkDe(loja) + '\n\nSe preferir, responda *2* pra pedir por aqui.'); return; }
@@ -402,9 +416,19 @@ module.exports = function instalarAtendente(ctx) {
       }
       case 'carrinho':
         if (x === 1) return irCats(loja, est, diz);
-        if (x === 2) return iniciarEndereco(loja, tel, est, diz);
+        if (x === 2) { if (await oferecerSugestao(loja, est, diz)) return; return iniciarEndereco(loja, tel, est, diz); }
         if (x === 3) { est.etapa = 'remover'; diz('Qual item você quer remover?\n\n' + est.carrinho.map((i, k) => n(k + 1) + i.nome + ' – ' + reais(i.preco)).join('\n') + '\n' + n(0) + 'Voltar'); return; }
         naoEntendi(); diz(msgCarrinho(est.carrinho)); return;
+      case 'sugestao': {
+        const ps = est.sugLista || [];
+        if (x === 0 && /^\s*0\s*$/.test(t)) return iniciarEndereco(loja, tel, est, diz);
+        const p = x ? await produto(loja, ps[x - 1]) : null;
+        if (!p) { naoEntendi(); diz(est.sugTxt || ''); return; }
+        est.atual = { id: p.id, gi: 0, escolhas: [] };
+        const gs = varsDe(p);
+        if (gs.length) { est.etapa = 'var'; diz(msgGrupo(p, gs[0])); return; }
+        est.etapa = 'obs'; diz('*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n\nAlguma observação?\nEscreva aqui ou responda *0* pra pular.'); return;
+      }
       case 'remover':
         if (x && est.carrinho[x - 1]) { const r = est.carrinho.splice(x - 1, 1)[0]; diz('🗑️ Removido: ' + r.nome); }
         if (!est.carrinho.length) { diz('Seu pedido ficou vazio.'); return irCats(loja, est, diz); }
@@ -500,6 +524,23 @@ module.exports = function instalarAtendente(ctx) {
     if (rv.cidade) est.end.cidade = rv.cidade;
     est.etapa = 'loc_numero';
     diz('📍 Localização recebida! ' + (est.end.rua ? '(' + est.end.rua + (est.end.bairro ? ' – ' + est.end.bairro : '') + ')' : '') + '\n\nConfirma o *número* da casa/prédio:' + (est.end.numero ? ' (responda *0* se é ' + est.end.numero + ')' : ''));
+  }
+  // Sugestao antes de finalizar (a loja liga e escolhe a categoria/produtos): oferece uma vez por pedido,
+  // e nao oferece se o cliente ja pegou algo daquela categoria/daqueles produtos
+  async function oferecerSugestao(loja, est, diz) {
+    if (!loja.atend_sug_ativo || est.sugFeita) return false;
+    const cats = await cardapio(loja);
+    const todos = [].concat(...cats.map((c) => c.prods.map((p) => Object.assign({ _cat: c.nome }, p))));
+    const ids = idsSug(loja); const cat = String(loja.atend_sug_cat || '').trim().toLowerCase();
+    let lista = ids.length ? ids.map((id) => todos.find((p) => p.id === id)).filter(Boolean) : todos.filter((p) => cat && String(p._cat).toLowerCase() === cat);
+    lista = lista.slice(0, 9);
+    if (!lista.length) return false;
+    const naLista = new Set(lista.map((p) => p.id));
+    const doCarrinho = (est.carrinho || []).map((i) => todos.find((p) => p.id === i.id)).filter(Boolean);
+    if (doCarrinho.some((p) => naLista.has(p.id) || (cat && String(p._cat).toLowerCase() === cat))) return false;
+    est.sugFeita = true; est.sugLista = lista.map((p) => p.id);
+    est.sugTxt = (loja.atend_sug_texto || TEXTO_SUG) + '\n\n' + lista.map((p, i) => n(i + 1) + nomeProd(p) + ' – ' + reais(p.preco)).join('\n') + '\n' + n(0) + 'Não, obrigado. Finalizar';
+    est.etapa = 'sugestao'; diz(est.sugTxt); return true;
   }
   async function produto(loja, id) { if (!id) return null; return (await pool.query('SELECT * FROM produtos WHERE id=$1 AND loja_id=$2 AND ativo IS NOT FALSE', [id, loja.id])).rows[0] || null; }
   async function irCats(loja, est, diz) { const cats = await cardapio(loja); if (!cats.length) { est.etapa = 'menu'; diz('O cardápio ainda está vazio 😕 Peça pelo link: ' + linkDe(loja)); return; } est.etapa = 'cats'; diz(msgCats(cats, (est.carrinho || []).length)); }
@@ -617,7 +658,7 @@ module.exports = function instalarAtendente(ctx) {
       } else diz('💸 A loja vai te passar a chave Pix por aqui.');
     }
     try { await pool.query('UPDATE orders SET cobpix_enviada=true WHERE id=$1', [pedido.id]); } catch (e3) {} // ja confirmado aqui: o Premium de confirmacao nao manda de novo
-    est.etapa = 'fim'; est.carrinho = []; est.ultimoPedido = pedido.id;
+    est.etapa = 'fim'; est.carrinho = []; est.ultimoPedido = pedido.id; est.sugFeita = false;
     pausar('pedido_feito'); // depois do pedido (comprovante, duvidas) quem conversa e a loja
   }
 
