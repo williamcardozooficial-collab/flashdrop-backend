@@ -26,6 +26,14 @@ module.exports = function instalarAtendente(ctx) {
   const reais = (v) => 'R$ ' + r2(v).toFixed(2).replace('.', ',');
   const soDig = (t) => String(t || '').replace(/\D/g, '');
   const fim10 = (t) => soDig(t).slice(-10);
+  // Telefone no padrao do sistema: DDD + numero (11 digitos). O WhatsApp manda com 55 na frente e, as vezes,
+  // sem o 9 do celular (ex: 555491234567) - aqui vira 54991234567, igual ao cadastro e aos pedidos.
+  function telBR(t) {
+    let d = soDig(t);
+    if ((d.length === 12 || d.length === 13) && d.startsWith('55')) d = d.slice(2);
+    if (d.length === 10 && /[6-9]/.test(d[2])) d = d.slice(0, 2) + '9' + d.slice(2);
+    return d;
+  }
   const NUM = ['0️⃣', '1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣', '🔟'];
   const n = (i) => (NUM[i] || (i + ')')) + ' ';
 
@@ -82,7 +90,7 @@ module.exports = function instalarAtendente(ctx) {
   app.post('/atendente/assumir', async (req, res) => {
     try {
       await pronto; const u = await lojaDoToken(req, res); if (!u) return;
-      const tel = soDig(req.body && req.body.telefone);
+      const tel = telBR(req.body && req.body.telefone);
       await pool.query("UPDATE atend_sessao SET pausado_ate=$3, motivo_pausa='loja_assumiu' WHERE loja_id=$1 AND telefone=$2", [u.id, tel, Date.now() + PAUSA_MS]);
       res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
@@ -92,7 +100,7 @@ module.exports = function instalarAtendente(ctx) {
   app.post('/atendente/devolver', async (req, res) => {
     try {
       await pronto; const u = await lojaDoToken(req, res); if (!u) return;
-      const tel = soDig(req.body && req.body.telefone);
+      const tel = telBR(req.body && req.body.telefone);
       await pool.query("UPDATE atend_sessao SET pausado_ate=0, motivo_pausa=NULL, estado=$3, cobradas=0, atualizado_em=0 WHERE loja_id=$1 AND telefone=$2", [u.id, tel, JSON.stringify({ etapa: 'novo' })]);
       res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
@@ -113,9 +121,9 @@ module.exports = function instalarAtendente(ctx) {
     try {
       if (!segredoOk(req)) return res.status(403).json({ error: 'Unauthorized' });
       await pronto;
-      const b = req.body || {}; const tel = soDig(b.phone);
+      const b = req.body || {}; const tel = telBR(b.phone);
       const lr = await pool.query("SELECT id FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(b.lojaId || '')]);
-      if (lr.rows.length && tel) await pool.query("UPDATE atend_sessao SET pausado_ate=$3, motivo_pausa='loja_respondeu' WHERE loja_id=$1 AND right(telefone,10)=$2", [lr.rows[0].id, tel.slice(-10), Date.now() + PAUSA_MS]);
+      if (lr.rows.length && tel) await pool.query("UPDATE atend_sessao SET pausado_ate=$3, motivo_pausa='loja_respondeu' WHERE loja_id=$1 AND telefone=$2", [lr.rows[0].id, tel, Date.now() + PAUSA_MS]);
       res.json({ ok: true });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
@@ -260,7 +268,7 @@ module.exports = function instalarAtendente(ctx) {
 
   // ---------- maquina de conversa ----------
   async function processar(b) {
-    const tel = soDig(b.phone); if (tel.length < 8) return [];
+    const tel = telBR(b.phone); if (tel.length < 8) return [];
     const loja = await dadosLoja(b.lojaId); if (!loja || !loja.atend_ativo || !loja.loja_online) return [];
     let s = (await pool.query('SELECT * FROM atend_sessao WHERE loja_id=$1 AND telefone=$2', [loja.id, tel])).rows[0];
     const agora = Date.now();
