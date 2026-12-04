@@ -286,7 +286,8 @@ module.exports = function instalarCobrancaPix(ctx) {
     } catch (e) { console.error('[CONFIRMACAO WPP] pedido #' + (order && order.id) + ':', e.message); }
   }
 
-  const aoChegar = (order) => aoPreparar(order, 0);
+  // Pedido criado pelo atendente do WhatsApp ja mandou o resumo e o Pix na conversa: nao confirma de novo
+  const aoChegar = (order) => { const k = order && (order.loja_user + '|' + String(order.telefone_cliente || '').replace(/\D/g, '').slice(-10)); if (app.locals && app.locals.atendCriando && app.locals.atendCriando.has(k)) return Promise.resolve(); return aoPreparar(order, 0); };
   return { aoChegar, aoPreparar, enviarConfirmacao, montarMensagem, gerarPixCopiaCola, normalizarChave };
 };
 module.exports.gerarPixCopiaCola = gerarPixCopiaCola;

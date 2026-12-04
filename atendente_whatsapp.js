@@ -1,0 +1,553 @@
+'use strict';
+// ===== PREMIUM: ATENDENTE DO CARDAPIO NO WHATSAPP (robo por numeros, sem IA) =====
+// O robo do WhatsApp DA LOJA atende o cliente sozinho: saudacao com menu (1 cardapio virtual, 2 pedir por aqui,
+// 3 falar com atendente), categorias -> produtos -> opcoes (mesmas regras do cardapio: obrigatorio, quantidade,
+// preco) -> observacao, um item por vez; endereco (salvos do cadastro/ultimo pedido, ou rua -> numero -> bairro ->
+// casa/apto -> referencia; se nao achar, pede a localizacao do WhatsApp; se nao der, chama a loja); forma de pagamento
+// (as que a loja marcou, com os avisos); resumo; e cria o pedido igual ao do cardapio (POST /orders).
+// So com a loja online (cardapio aberto) e so em conversa privada. Se alguem da loja responder pelo celular, ou clicar
+// em "Assumir" no painel, o robo para naquela conversa (2h). R$ 0,10 por mensagem enviada pelo robo (7 dias gratis
+// na 1a vez); teto de 40 mensagens cobradas por conversa sem pedido -> passa pra loja.
+const PRECO_MSG = 0.10;
+const DIAS_TESTE = 7;
+const TETO_SEM_PEDIDO = 40;
+const PAUSA_MS = 2 * 3600 * 1000;
+const EXPIRA_MS = 30 * 60 * 1000;
+const TIPO_EVENTO = 'premium_atendente_whatsapp';
+const LINK_CARDAPIO = 'https://flashdrop-frontend-six.vercel.app/cardapio/';
+const UA = { 'User-Agent': 'FlashDropDelivery/1.0 (atendente whatsapp)' };
+
+module.exports = function instalarAtendente(ctx) {
+  const { app, pool, axios, tokenDe, saldoBloqueadoLoja, lojaBotSecret, calcTele, disponibilidadePagamento, estadoFuncionamento, configFuncionamento } = ctx;
+  const porta = ctx.porta || process.env.PORT || 3000;
+  const urlInterna = ctx.urlInterna || ('http://127.0.0.1:' + porta);
+  app.locals.atendCriando = app.locals.atendCriando || new Set();
+  const r2 = (v) => Math.round((parseFloat(v) || 0) * 100) / 100;
+  const reais = (v) => 'R$ ' + r2(v).toFixed(2).replace('.', ',');
+  const soDig = (t) => String(t || '').replace(/\D/g, '');
+  const fim10 = (t) => soDig(t).slice(-10);
+  const NUM = ['0️⃣', '1️⃣', '2️⃣', '3️⃣', '4️⃣', '5️⃣', '6️⃣', '7️⃣', '8️⃣', '9️⃣', '🔟'];
+  const n = (i) => (NUM[i] || (i + ')')) + ' ';
+
+  async function criar() {
+    const qs = [
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_ativo BOOLEAN DEFAULT false',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_teste_ate BIGINT',
+      `CREATE TABLE IF NOT EXISTS atend_sessao (id SERIAL PRIMARY KEY, loja_id INTEGER NOT NULL, telefone VARCHAR(20) NOT NULL, chat_id TEXT,
+         estado JSONB DEFAULT '{}', cobradas INTEGER DEFAULT 0, pausado_ate BIGINT DEFAULT 0, motivo_pausa VARCHAR(30),
+         atualizado_em BIGINT DEFAULT 0, criado_em TIMESTAMP DEFAULT NOW(), UNIQUE (loja_id, telefone))`
+    ];
+    for (const q of qs) { try { await pool.query(q); } catch (e) { console.error('[ATENDENTE] banco:', e.message); } }
+  }
+  const pronto = criar();
+
+  function estadoLoja(u) {
+    const t = parseInt(u.atend_teste_ate, 10) || 0; const agora = Date.now();
+    return { ativo: !!u.atend_ativo, em_teste: t > agora, teste_ate: t || null, teste_usado: !!t, dias_teste_restantes: t > agora ? Math.ceil((t - agora) / 86400000) : 0, preco: PRECO_MSG };
+  }
+  async function lojaDoToken(req, res) {
+    const lj = tokenDe(req, 'loja'); if (!lj) { res.status(401).json({ error: 'Faça login de novo na loja.' }); return null; }
+    const r = await pool.query("SELECT id, username, atend_ativo, atend_teste_ate FROM users WHERE id=$1 AND role='loja'", [lj.id]);
+    if (!r.rows.length) { res.status(404).json({ error: 'Loja não encontrada.' }); return null; }
+    return r.rows[0];
+  }
+  const segredoOk = (req) => (req.headers['x-bot-secret'] || '') === lojaBotSecret;
+
+  // ---------- rotas da loja ----------
+  app.get('/atendente/config', async (req, res) => {
+    try { await pronto; const u = await lojaDoToken(req, res); if (!u) return; res.json(estadoLoja(u)); }
+    catch (e) { res.status(500).json({ error: e.message }); }
+  });
+  app.post('/atendente/config', async (req, res) => {
+    try {
+      await pronto; const u = await lojaDoToken(req, res); if (!u) return;
+      const ligado = !!(req.body && req.body.ativo);
+      const r = await pool.query('UPDATE users SET atend_ativo=$2, atend_teste_ate=CASE WHEN $2 AND atend_teste_ate IS NULL THEN $3::bigint ELSE atend_teste_ate END WHERE id=$1 RETURNING id, username, atend_ativo, atend_teste_ate', [u.id, ligado, Date.now() + DIAS_TESTE * 86400000]);
+      res.json(Object.assign({ ok: true }, estadoLoja(r.rows[0])));
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+  // Conversas que o robo esta atendendo agora (janelinha do painel)
+  app.get('/atendente/conversas', async (req, res) => {
+    try {
+      await pronto; const u = await lojaDoToken(req, res); if (!u) return;
+      const r = await pool.query("SELECT telefone, estado->>'etapa' AS etapa, estado->>'nome' AS nome, pausado_ate, motivo_pausa, atualizado_em FROM atend_sessao WHERE loja_id=$1 AND atualizado_em > $2 ORDER BY atualizado_em DESC LIMIT 20", [u.id, Date.now() - EXPIRA_MS]);
+      const agora = Date.now();
+      res.json(r.rows.map((x) => ({
+        telefone: x.telefone, nome: x.nome || null, etapa: x.etapa,
+        pausado: (parseInt(x.pausado_ate, 10) || 0) > agora, pediu_atendente: x.motivo_pausa === 'pediu_atendente' && (parseInt(x.pausado_ate, 10) || 0) > agora
+      })).filter((x) => (x.etapa && x.etapa !== 'fim' && !x.pausado) || x.pediu_atendente));
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+  app.post('/atendente/assumir', async (req, res) => {
+    try {
+      await pronto; const u = await lojaDoToken(req, res); if (!u) return;
+      const tel = soDig(req.body && req.body.telefone);
+      await pool.query("UPDATE atend_sessao SET pausado_ate=$3, motivo_pausa='loja_assumiu' WHERE loja_id=$1 AND telefone=$2", [u.id, tel, Date.now() + PAUSA_MS]);
+      res.json({ ok: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // ---------- rotas do robo da loja ----------
+  // Quais lojas precisam ficar acordadas lendo mensagens (atendente ligado + loja online)
+  app.get('/atendente/lojas-ativas', async (req, res) => {
+    try {
+      if (!segredoOk(req)) return res.status(403).json({ error: 'Unauthorized' });
+      await pronto;
+      const r = await pool.query("SELECT username FROM users WHERE role='loja' AND atend_ativo=true AND loja_online=true");
+      res.json({ lojas: r.rows.map((x) => x.username) });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+  // Alguem da loja respondeu pelo celular: o robo para nessa conversa
+  app.post('/atendente/loja-respondeu', async (req, res) => {
+    try {
+      if (!segredoOk(req)) return res.status(403).json({ error: 'Unauthorized' });
+      await pronto;
+      const b = req.body || {}; const tel = soDig(b.phone);
+      const lr = await pool.query("SELECT id FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(b.lojaId || '')]);
+      if (lr.rows.length && tel) await pool.query("UPDATE atend_sessao SET pausado_ate=$3, motivo_pausa='loja_respondeu' WHERE loja_id=$1 AND right(telefone,10)=$2", [lr.rows[0].id, tel.slice(-10), Date.now() + PAUSA_MS]);
+      res.json({ ok: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+  // Mensagem do cliente -> respostas do robo
+  app.post('/atendente/mensagem', async (req, res) => {
+    try {
+      if (!segredoOk(req)) return res.status(403).json({ error: 'Unauthorized' });
+      await pronto;
+      res.json({ respostas: await processar(req.body || {}) });
+    } catch (e) { console.error('[ATENDENTE] mensagem:', e.message); res.json({ respostas: [] }); }
+  });
+
+  // ---------- dados ----------
+  async function dadosLoja(lojaRef) {
+    const r = await pool.query("SELECT id, username, name, slug, custom_id, address, lat, lng, credit, loja_online, loja_formas_pagamento, pix_key, pix_nome, cobpix_nome, cobpix_tipo, cobpix_chave, atend_ativo, atend_teste_ate FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
+    return r.rows[0] || null;
+  }
+  async function cardapio(loja) {
+    const cats = (await pool.query('SELECT id, nome, ordem FROM categorias_loja WHERE loja_id=$1 ORDER BY ordem ASC, id ASC', [loja.id])).rows;
+    const prods = (await pool.query('SELECT * FROM produtos WHERE loja_id=$1 AND ativo IS NOT FALSE ORDER BY ordem, nome', [loja.id])).rows;
+    const usados = new Set(); const lista = [];
+    for (const c of cats) {
+      const ps = prods.filter((p) => String(p.categoria) === String(c.nome) || String(p.categoria) === String(c.id));
+      ps.forEach((p) => usados.add(p.id));
+      if (ps.length) lista.push({ nome: c.nome, prods: ps });
+    }
+    const resto = prods.filter((p) => !usados.has(p.id));
+    if (resto.length) lista.push({ nome: 'Outros', prods: resto });
+    return lista;
+  }
+  const varsDe = (p) => { let v = p.variacoes; if (typeof v === 'string') { try { v = JSON.parse(v); } catch (e) { v = []; } } return Array.isArray(v) ? v.filter((g) => g && Array.isArray(g.opcoes) && g.opcoes.length) : []; };
+  const nomeProd = (p) => String(p.nome || '').replace(/^\d+\s*-\s*/, '');
+  function cidadeLoja(loja) { try { const a = JSON.parse(loja.address || '{}'); return a.cidade || 'Caxias do Sul'; } catch (e) { return 'Caxias do Sul'; } }
+  function enderecoLoja(loja) { try { const a = JSON.parse(loja.address || '{}'); return { texto: [a.rua && (a.rua + (a.num ? ' ' + a.num : '')), a.bairro, a.cidade].filter(Boolean).join(', ') || loja.address, bairro: a.bairro || null }; } catch (e) { return { texto: loja.address || '', bairro: null }; } }
+
+  // ---------- endereco ----------
+  async function bairrosDaRua(rua, cidade) {
+    try {
+      const r = await axios.get('https://nominatim.openstreetmap.org/search', { params: { street: rua, city: cidade, state: 'Rio Grande do Sul', country: 'Brasil', format: 'json', addressdetails: 1, limit: 15 }, headers: UA, timeout: 12000 });
+      const vistos = new Map();
+      for (const x of r.data || []) {
+        const a = x.address || {}; const b = a.suburb || a.neighbourhood || a.quarter || a.city_district || null;
+        const ruaNome = a.road || a.pedestrian || null;
+        if (b && !vistos.has(b.toLowerCase())) vistos.set(b.toLowerCase(), { bairro: b, rua: ruaNome, lat: parseFloat(x.lat), lng: parseFloat(x.lon) });
+      }
+      return [...vistos.values()].slice(0, 8);
+    } catch (e) { return null; }
+  }
+  async function geocodificar(end) {
+    try {
+      const key = process.env.GOOGLE_MAPS_KEY;
+      if (key) {
+        const r = await axios.get('https://maps.googleapis.com/maps/api/geocode/json', { params: { address: end + ', Brasil', key, region: 'br' }, timeout: 10000 });
+        const x = r.data && r.data.results && r.data.results[0];
+        if (x && x.geometry && !/APPROXIMATE/.test(x.geometry.location_type || '')) return { lat: x.geometry.location.lat, lng: x.geometry.location.lng };
+      }
+    } catch (e) {}
+    try {
+      const r = await axios.get('https://nominatim.openstreetmap.org/search', { params: { q: end + ', Brasil', format: 'json', limit: 1 }, headers: UA, timeout: 10000 });
+      if (r.data && r.data[0]) return { lat: parseFloat(r.data[0].lat), lng: parseFloat(r.data[0].lon) };
+    } catch (e) {}
+    return null;
+  }
+  async function reverso(lat, lng) {
+    try {
+      const r = await axios.get('https://nominatim.openstreetmap.org/reverse', { params: { lat, lon: lng, format: 'json' }, headers: UA, timeout: 10000 });
+      const a = (r.data && r.data.address) || {};
+      return { rua: a.road || a.pedestrian || a.street || '', bairro: a.suburb || a.neighbourhood || a.city_district || a.quarter || '', cidade: a.city || a.town || a.village || a.municipality || '', numero: a.house_number || '' };
+    } catch (e) { return {}; }
+  }
+  async function kmRota(la1, lo1, la2, lo2) {
+    try {
+      const r = await axios.get('https://router.project-osrm.org/route/v1/driving/' + lo1 + ',' + la1 + ';' + lo2 + ',' + la2, { params: { overview: 'false' }, timeout: 10000 });
+      if (r.data && r.data.code === 'Ok' && r.data.routes && r.data.routes[0]) return r.data.routes[0].distance / 1000;
+    } catch (e) {}
+    return null;
+  }
+  async function enderecosSalvos(loja, tel) {
+    const lista = [];
+    try {
+      const c = (await pool.query("SELECT * FROM clientes_loja WHERE loja_id=$1 AND right(regexp_replace(celular,'\\D','','g'),10)=$2 LIMIT 1", [loja.id, fim10(tel)])).rows[0];
+      if (c) {
+        if (c.rua) lista.push({ rua: c.rua, numero: c.numero || '', complemento: c.complemento || '', bairro: c.bairro || '', cidade: c.cidade || cidadeLoja(loja) });
+        if (c.rua2) lista.push({ rua: c.rua2, numero: c.numero2 || '', complemento: c.complemento2 || '', bairro: c.bairro2 || '', cidade: c.cidade2 || c.cidade || cidadeLoja(loja) });
+      }
+      const o = (await pool.query("SELECT endereco_entrega, bairro_destino, complemento_entrega, entrega_lat, entrega_lng FROM orders WHERE loja_user=$1 AND right(regexp_replace(telefone_cliente,'\\D','','g'),10)=$2 AND endereco_entrega IS NOT NULL AND endereco_entrega <> 'Retirada na loja' ORDER BY id DESC LIMIT 1", [loja.username, fim10(tel)])).rows[0];
+      if (o) {
+        const partes = String(o.endereco_entrega).split(' - ')[0].split(',').map((x) => x.trim());
+        const ult = { rua: partes[0] || '', numero: partes[1] || '', bairro: o.bairro_destino || partes[2] || '', cidade: partes[3] || cidadeLoja(loja), complemento: o.complemento_entrega || '', lat: parseFloat(o.entrega_lat) || null, lng: parseFloat(o.entrega_lng) || null, ultimo: true };
+        const igual = lista.find((x) => x.rua.toLowerCase() === ult.rua.toLowerCase() && soDig(x.numero) === soDig(ult.numero));
+        if (igual) { igual.lat = ult.lat; igual.lng = ult.lng; igual.ultimo = true; } else if (ult.rua) lista.push(ult);
+      }
+    } catch (e) { console.error('[ATENDENTE] enderecos salvos:', e.message); }
+    return lista.slice(0, 3);
+  }
+  async function nomeConhecido(loja, tel) {
+    try {
+      const c = (await pool.query("SELECT nome FROM clientes_loja WHERE loja_id=$1 AND right(regexp_replace(celular,'\\D','','g'),10)=$2 LIMIT 1", [loja.id, fim10(tel)])).rows[0];
+      if (c && c.nome) return c.nome;
+      const o = (await pool.query("SELECT nome_cliente FROM orders WHERE loja_user=$1 AND right(regexp_replace(telefone_cliente,'\\D','','g'),10)=$2 AND nome_cliente IS NOT NULL ORDER BY id DESC LIMIT 1", [loja.username, fim10(tel)])).rows[0];
+      return o ? o.nome_cliente : null;
+    } catch (e) { return null; }
+  }
+  const textoEnd = (e) => [e.rua && (e.rua + (e.numero ? ', ' + e.numero : '')), e.complemento, e.bairro].filter(Boolean).join(' - ');
+
+  // ---------- textos ----------
+  function saudacao(loja) {
+    const h = parseInt(new Date().toLocaleString('en-US', { timeZone: 'America/Sao_Paulo', hour: 'numeric', hour12: false }), 10) % 24;
+    return h < 12 ? 'Bom dia' : h < 18 ? 'Boa tarde' : 'Boa noite';
+  }
+  const msgMenu = (loja) => saudacao(loja) + '! 😊 Bem-vindo(a) à *' + (loja.name || 'loja') + '*.\n\nO que você deseja?\n' + n(1) + 'Fazer pedido pelo cardápio virtual\n' + n(2) + 'Pedir por aqui pelo WhatsApp\n' + n(3) + 'Falar com um atendente\n\nResponda com o número.';
+  const linkDe = (loja) => LINK_CARDAPIO + encodeURIComponent(loja.slug || loja.custom_id || 'cardapio');
+  function msgCats(cats, temCarrinho) {
+    return '📋 *Cardápio*\nQual parte você quer ver?\n\n' + cats.map((c, i) => n(i + 1) + c.nome).join('\n') + '\n\n' + n(0) + (temCarrinho ? 'Voltar ao seu pedido' : 'Voltar ao início');
+  }
+  function precoProd(p) {
+    if (parseFloat(p.preco) > 0) return reais(p.preco);
+    let m = null; varsDe(p).forEach((g) => g.opcoes.forEach((o) => { const x = parseFloat(o.preco); if (x > 0 && (m === null || x < m)) m = x; }));
+    return m !== null ? 'a partir de ' + reais(m) : '';
+  }
+  const msgProds = (cat) => '*' + cat.nome + '*\n\n' + cat.prods.map((p, i) => n(i + 1) + nomeProd(p) + (precoProd(p) ? ' – ' + precoProd(p) : '')).join('\n') + '\n\n' + n(0) + 'Voltar às categorias';
+  function msgGrupo(p, g) {
+    const max = parseInt(g.qtd, 10) || 0;
+    const regra = g.obrigatorio ? (max === 1 ? 'Escolha 1 (obrigatório)' : 'Obrigatório' + (max > 1 ? ', escolha até ' + max : ', escolha quantas quiser')) : (max === 1 ? 'Opcional, escolha 1' : 'Opcional' + (max > 1 ? ', escolha até ' + max : ', escolha quantas quiser'));
+    return '*' + nomeProd(p) + '*\n' + g.nome + ' – ' + regra + (max !== 1 ? ' (ex: 1 e 3)' : '') + '\n\n' + g.opcoes.map((o, i) => n(i + 1) + o.nome + (parseFloat(o.preco) > 0 ? ' (+' + reais(o.preco) + ')' : '')).join('\n') + (g.obrigatorio ? '' : '\n' + n(0) + 'Nenhum, continuar');
+  }
+  const totalItens = (car) => car.reduce((s, i) => s + (parseFloat(i.preco) || 0), 0);
+  function linhasCarrinho(car) { return car.map((i, k) => '• ' + i.nome + (i.adicionais && i.adicionais.length ? ' (' + i.adicionais.map((a) => a.replace(/^[^:]+:\s*/, '').replace(/\s*\(\+R\$[\d.]+\)/, '')).join(', ') + ')' : '') + ' – ' + reais(i.preco) + (i.obs ? '\n   📝 ' + i.obs : '')).join('\n'); }
+  const msgCarrinho = (car) => '🛒 *Seu pedido até agora:*\n' + linhasCarrinho(car) + '\n\nTotal dos produtos: *' + reais(totalItens(car)) + '*\n\nO que deseja fazer?\n' + n(1) + 'Adicionar mais produtos\n' + n(2) + 'Finalizar pedido\n' + n(3) + 'Remover um item';
+  const NOME_PAG = { pix_direto: '💸 PIX', dinheiro: '💵 Dinheiro', cartao_credito: '💳 Cartão (maquininha)', cartao_debito: '💳 Cartão (maquininha)', cartao_aproximacao: '💳 Cartão por aproximação' };
+  function formasDe(loja) {
+    let f = String(loja.loja_formas_pagamento || '').split(',').map((x) => x.trim()).filter(Boolean);
+    if (!f.length) f = ['pix', 'dinheiro', 'cartao_credito'];
+    return f.filter((x) => NOME_PAG[x]);
+  }
+  const AVISO_PAG = {
+    dinheiro: '⚠️ O motoboy pode estar sem troco. Nesse caso o troco pode voltar pra você por Pix.',
+    cartao_credito: '⚠️ Pagamento no cartão somente por aproximação.',
+    cartao_debito: '⚠️ Pagamento no cartão somente por aproximação.',
+    cartao_aproximacao: '⚠️ Pagamento no cartão somente por aproximação.'
+  };
+
+  // ---------- maquina de conversa ----------
+  async function processar(b) {
+    const tel = soDig(b.phone); if (tel.length < 8) return [];
+    const loja = await dadosLoja(b.lojaId); if (!loja || !loja.atend_ativo || !loja.loja_online) return [];
+    let s = (await pool.query('SELECT * FROM atend_sessao WHERE loja_id=$1 AND telefone=$2', [loja.id, tel])).rows[0];
+    const agora = Date.now();
+    if (s && (parseInt(s.pausado_ate, 10) || 0) > agora) return []; // loja atendendo
+    if (!s) s = (await pool.query('INSERT INTO atend_sessao (loja_id, telefone, chat_id, estado, atualizado_em) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (loja_id, telefone) DO UPDATE SET chat_id=EXCLUDED.chat_id RETURNING *', [loja.id, tel, b.chatId || null, JSON.stringify({ etapa: 'novo' }), agora])).rows[0];
+    let est = s.estado || {};
+    if (!est.etapa || est.etapa === 'fim' || (parseInt(s.atualizado_em, 10) || 0) < agora - EXPIRA_MS || (parseInt(s.pausado_ate, 10) || 0) > 0) est = { etapa: 'novo' };
+    let cobradas = parseInt(s.cobradas, 10) || 0;
+    if (est.etapa === 'novo') cobradas = 0;
+    const st = estadoLoja(loja);
+    const saida = []; let pausar = null;
+    const msg = { tipo: b.tipo || 'chat', texto: String(b.texto || '').trim(), lat: parseFloat(b.lat), lng: parseFloat(b.lng), nomeContato: b.nomeContato || '' };
+    try { await passo(loja, tel, est, msg, saida, (m) => { pausar = m; }); }
+    catch (e) { console.error('[ATENDENTE] passo:', e.message); saida.length = 0; saida.push({ texto: 'Ops, tive um probleminha aqui 😕 Vou chamar um atendente da loja pra te ajudar.' }); pausar = 'erro'; }
+    // Teto por conversa sem pedido
+    if (!pausar && !st.em_teste && cobradas + saida.length > TETO_SEM_PEDIDO && est.etapa !== 'fim') {
+      saida.length = 0; saida.push({ texto: 'Vou chamar um atendente da loja pra continuar com você 😉 Aguarde um pouquinho.' }); pausar = 'teto';
+    }
+    // Cobranca: R$ 0,10 por mensagem enviada (fora do teste). Sem saldo: o robo fica quieto e a loja atende.
+    const cobrar = st.em_teste || pausar === 'teto' ? 0 : saida.length;
+    if (cobrar > 0) {
+      const valor = r2(cobrar * PRECO_MSG);
+      const bloq = await Promise.resolve(saldoBloqueadoLoja(loja.username)).then((v) => parseFloat(v) || 0).catch(() => 0);
+      const deb = await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2 AND COALESCE(credit,0) - $3 >= $1 RETURNING credit', [valor, loja.id, bloq]);
+      if (!deb.rows.length) { console.log('[ATENDENTE] ' + loja.username + ' sem saldo: robo quieto'); return []; }
+      try {
+        await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao) VALUES ($1,$2,$3,$4)', [loja.id, TIPO_EVENTO, valor, 'Atendente WhatsApp - ' + cobrar + ' mensagem(ns)']);
+        await pool.query('UPDATE platform_wallet SET balance = balance + $1, total_ganho = total_ganho + $1, updated_at=NOW() WHERE id=1', [valor]);
+        await pool.query('INSERT INTO platform_events (tipo, valor, descricao) VALUES ($1,$2,$3)', ['receita_' + TIPO_EVENTO, valor, 'Atendente WhatsApp - ' + cobrar + ' msg (' + (loja.name || loja.username) + ')']);
+      } catch (eC) { console.error('[ATENDENTE] cobrança:', eC.message); }
+    }
+    cobradas = est.etapa === 'fim' ? 0 : cobradas + cobrar;
+    await pool.query('UPDATE atend_sessao SET estado=$3, cobradas=$4, atualizado_em=$5, chat_id=COALESCE($6, chat_id), pausado_ate=$7, motivo_pausa=$8 WHERE loja_id=$1 AND telefone=$2',
+      [loja.id, tel, JSON.stringify(est), cobradas, Date.now(), b.chatId || null, pausar ? Date.now() + PAUSA_MS : 0, pausar ? (pausar === 'atendente' ? 'pediu_atendente' : pausar) : null]);
+    return saida;
+  }
+
+  function nums(texto) { return (String(texto).match(/\d+/g) || []).map((x) => parseInt(x, 10)); }
+  function umNum(texto) { const t = String(texto).trim(); return /^\d{1,2}$/.test(t) ? parseInt(t, 10) : null; }
+
+  async function passo(loja, tel, est, msg, saida, pausar) {
+    const diz = (t, qr) => saida.push(qr ? { texto: t, qr } : { texto: t });
+    const t = msg.tipo === 'chat' ? msg.texto : '';
+    const x = umNum(t);
+    const naoEntendi = (prompt) => diz('Não entendi 😅 ' + (prompt || 'Responda com o número da opção.'));
+    if (msg.tipo !== 'chat' && msg.tipo !== 'location') { diz('Por aqui eu entendo só texto e números 😉'); return reenviar(loja, est, diz); }
+    if (msg.tipo === 'location' && est.etapa !== 'loc') {
+      if (['rua', 'numero', 'bairro', 'ref', 'end_escolha', 'tipo', 'tem_bloco', 'bloco', 'apto'].indexOf(est.etapa) !== -1) { est.end = est.end || { cidade: cidadeLoja(loja) }; est.etapa = 'loc'; }
+      else { est.locPendente = { lat: msg.lat, lng: msg.lng }; diz('📍 Guardei sua localização pra entrega 😉'); return reenviar(loja, est, diz); }
+    }
+    if (/^menu$/i.test(t)) { est.etapa = 'menu'; diz(msgMenu(loja)); return; }
+
+    switch (est.etapa) {
+      case 'novo':
+        est.etapa = 'menu'; est.carrinho = est.carrinho || [];
+        diz(msgMenu(loja)); return;
+      case 'menu':
+        if (x === 1) { diz('🛒 Faça seu pedido pelo nosso cardápio virtual:\n' + linkDe(loja) + '\n\nSe preferir, responda *2* pra pedir por aqui.'); return; }
+        if (x === 2) {
+          const f = estadoFuncionamento(await configFuncionamento(), Date.now());
+          if (f && f.aberto_agora === false) { diz('No momento os pedidos estão só pelo cardápio virtual 😉\n' + linkDe(loja)); return; }
+          return irCats(loja, est, diz);
+        }
+        if (x === 3) { diz('👍 Já chamei um atendente da loja. Aguarde um pouquinho que já vamos te responder!'); pausar('atendente'); est.etapa = 'fim'; return; }
+        diz(msgMenu(loja)); return;
+      case 'cats': {
+        const cats = await cardapio(loja);
+        if (x === 0) { if ((est.carrinho || []).length) { est.etapa = 'carrinho'; diz(msgCarrinho(est.carrinho)); } else { est.etapa = 'menu'; diz(msgMenu(loja)); } return; }
+        if (x && cats[x - 1]) { est.cat = x - 1; est.etapa = 'prods'; diz(msgProds(cats[x - 1])); return; }
+        naoEntendi(); diz(msgCats(cats, (est.carrinho || []).length)); return;
+      }
+      case 'prods': {
+        const cats = await cardapio(loja); const cat = cats[est.cat];
+        if (!cat || x === 0) return irCats(loja, est, diz);
+        const p = x ? cat.prods[x - 1] : null;
+        if (!p) { naoEntendi(); diz(msgProds(cat)); return; }
+        est.atual = { id: p.id, gi: 0, escolhas: [] };
+        const gs = varsDe(p);
+        if (gs.length) { est.etapa = 'var'; diz(msgGrupo(p, gs[0])); return; }
+        est.etapa = 'obs'; diz('*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n\nAlguma observação? (ex: sem cebola)\nEscreva aqui ou responda *0* pra pular.'); return;
+      }
+      case 'var': {
+        const p = await produto(loja, est.atual && est.atual.id); if (!p) return irCats(loja, est, diz);
+        const gs = varsDe(p); const g = gs[est.atual.gi]; if (!g) { est.etapa = 'obs'; diz('Alguma observação? Escreva aqui ou responda *0* pra pular.'); return; }
+        const max = parseInt(g.qtd, 10) || 0;
+        let esc = nums(t).filter((k) => k !== 0);
+        const pulou = /^\s*0\s*$/.test(t);
+        if (!t || (!esc.length && !pulou)) { naoEntendi(); diz(msgGrupo(p, g)); return; }
+        esc = [...new Set(esc)];
+        if (esc.some((k) => !g.opcoes[k - 1])) { diz('Opção inválida 😅'); diz(msgGrupo(p, g)); return; }
+        if (g.obrigatorio && !esc.length) { diz('Essa escolha é obrigatória 😉'); diz(msgGrupo(p, g)); return; }
+        if (max > 0 && esc.length > max) { diz('Você pode escolher no máximo ' + max + ' aqui.'); diz(msgGrupo(p, g)); return; }
+        est.atual.escolhas[est.atual.gi] = esc.map((k) => k - 1);
+        est.atual.gi++;
+        if (gs[est.atual.gi]) { diz(msgGrupo(p, gs[est.atual.gi])); return; }
+        est.etapa = 'obs'; diz('Alguma observação? (ex: sem cebola)\nEscreva aqui ou responda *0* pra pular.'); return;
+      }
+      case 'obs': {
+        const p = await produto(loja, est.atual && est.atual.id); if (!p) return irCats(loja, est, diz);
+        const gs = varsDe(p); let extra = 0; const ad = [];
+        (est.atual.escolhas || []).forEach((lst, gi) => (lst || []).forEach((oi) => { const g = gs[gi]; const o = g && g.opcoes[oi]; if (o) { const pr = parseFloat(o.preco) || 0; extra += pr; ad.push(g.nome + ': ' + o.nome + (pr > 0 ? ' (+R$' + pr.toFixed(2) + ')' : '')); } }));
+        const obs = /^\s*0\s*$/.test(t) ? '' : t.slice(0, 200);
+        est.carrinho = est.carrinho || [];
+        est.carrinho.push({ id: p.id, nome: nomeProd(p), preco: r2((parseFloat(p.preco) || 0) + extra), adicionais: ad, obs, valido_promocao: p.valido_promocao !== false });
+        est.atual = null; est.etapa = 'carrinho';
+        diz('✅ Adicionado!\n\n' + msgCarrinho(est.carrinho)); return;
+      }
+      case 'carrinho':
+        if (x === 1) return irCats(loja, est, diz);
+        if (x === 2) return iniciarEndereco(loja, tel, est, diz);
+        if (x === 3) { est.etapa = 'remover'; diz('Qual item você quer remover?\n\n' + est.carrinho.map((i, k) => n(k + 1) + i.nome + ' – ' + reais(i.preco)).join('\n') + '\n' + n(0) + 'Voltar'); return; }
+        naoEntendi(); diz(msgCarrinho(est.carrinho)); return;
+      case 'remover':
+        if (x && est.carrinho[x - 1]) { const r = est.carrinho.splice(x - 1, 1)[0]; diz('🗑️ Removido: ' + r.nome); }
+        if (!est.carrinho.length) { diz('Seu pedido ficou vazio.'); return irCats(loja, est, diz); }
+        est.etapa = 'carrinho'; diz(msgCarrinho(est.carrinho)); return;
+      case 'nome':
+        if (t.length < 2) { diz('Qual o seu nome?'); return; }
+        est.nome = t.slice(0, 80); return iniciarEndereco(loja, tel, est, diz);
+      case 'end_escolha': {
+        const ops = est.salvos || [];
+        if (x && ops[x - 1]) {
+          est.end = Object.assign({}, ops[x - 1]);
+          if (est.end.lat && est.end.lng) return irPagamento(loja, est, diz);
+          const c = await geocodificar([est.end.rua, est.end.numero, est.end.bairro, est.end.cidade].filter(Boolean).join(', '));
+          if (c) { est.end.lat = c.lat; est.end.lng = c.lng; return irPagamento(loja, est, diz); }
+          est.etapa = 'loc'; diz(msgLoc()); return;
+        }
+        if (x === ops.length + 1) { est.end = { cidade: cidadeLoja(loja) }; est.etapa = 'rua'; diz('📍 Qual o nome da *rua*?'); return; }
+        naoEntendi(); diz(msgSalvos(ops)); return;
+      }
+      case 'rua':
+        if (t.length < 3) { diz('📍 Qual o nome da *rua*?'); return; }
+        est.end.rua = t.slice(0, 120); est.etapa = 'numero'; diz('Qual o *número*?'); return;
+      case 'numero': {
+        if (!t) { diz('Qual o *número*?'); return; }
+        est.end.numero = t.slice(0, 15);
+        const bs = await bairrosDaRua(est.end.rua, est.end.cidade || cidadeLoja(loja));
+        if (bs && bs.length === 1) { est.end.bairro = bs[0].bairro; if (bs[0].rua) est.end.rua = bs[0].rua; est.etapa = 'tipo'; diz(msgTipo()); return; }
+        if (bs && bs.length > 1) { est.bairros = bs; est.etapa = 'bairro'; diz('Encontrei essa rua em mais de um bairro. Qual é o seu?\n\n' + bs.map((q, i) => n(i + 1) + q.bairro).join('\n') + '\n' + n(0) + 'Não está na lista'); return; }
+        est.etapa = 'loc'; diz(msgLoc('Não encontrei essa rua 😕')); return;
+      }
+      case 'bairro': {
+        const bs = est.bairros || [];
+        if (x && bs[x - 1]) { est.end.bairro = bs[x - 1].bairro; if (bs[x - 1].rua) est.end.rua = bs[x - 1].rua; est.etapa = 'tipo'; diz(msgTipo()); return; }
+        if (x === 0) { est.etapa = 'loc'; diz(msgLoc()); return; }
+        naoEntendi(); return;
+      }
+      case 'tipo':
+        if (x === 1) { est.end.tipo = 'casa'; return depoisTipo(loja, est, diz); }
+        if (x === 2) { est.end.tipo = 'apto'; est.etapa = 'tem_bloco'; diz('Tem *bloco*?\n' + n(1) + 'Sim\n' + n(2) + 'Não'); return; }
+        naoEntendi(); diz(msgTipo()); return;
+      case 'tem_bloco':
+        if (x === 1) { est.etapa = 'bloco'; diz('Qual o *bloco*?'); return; }
+        if (x === 2) { est.etapa = 'apto'; diz('Qual o número do *apartamento*?'); return; }
+        naoEntendi(); return;
+      case 'bloco': if (!t) return; est.end.bloco = t.slice(0, 20); est.etapa = 'apto'; diz('Qual o número do *apartamento*?'); return;
+      case 'apto': if (!t) return; est.end.apto = t.slice(0, 20); return depoisTipo(loja, est, diz);
+      case 'ref': {
+        est.end.ref = /^\s*0\s*$/.test(t) ? '' : t.slice(0, 150);
+        const c = await geocodificar([est.end.rua, est.end.numero, est.end.bairro, est.end.cidade || cidadeLoja(loja)].filter(Boolean).join(', '));
+        if (!c) { est.etapa = 'loc'; diz(msgLoc('Não consegui achar esse endereço no mapa 😕')); return; }
+        est.end.lat = c.lat; est.end.lng = c.lng; return irPagamento(loja, est, diz);
+      }
+      case 'loc': {
+        const lat = msg.tipo === 'location' ? msg.lat : (est.locPendente && est.locPendente.lat);
+        const lng = msg.tipo === 'location' ? msg.lng : (est.locPendente && est.locPendente.lng);
+        if (isFinite(lat) && isFinite(lng) && lat && lng) { est.end = est.end || { cidade: cidadeLoja(loja) }; return usarLocalizacao(est, lat, lng, diz); }
+        if (x === 9) { diz('👍 Já chamei um atendente da loja pra te ajudar com o endereço. Aguarde um pouquinho!'); pausar('atendente'); est.etapa = 'fim'; return; }
+        diz(msgLoc()); return;
+      }
+      case 'loc_numero':
+        if (!t) return;
+        if (!(/^\s*0\s*$/.test(t) && est.end.numero)) est.end.numero = t.slice(0, 15);
+        est.etapa = 'tipo'; diz(msgTipo()); return;
+      case 'pag': {
+        const fs = est.formas || [];
+        const f = x ? fs[x - 1] : null;
+        if (!f) { naoEntendi(); diz(await msgPag(loja, est)); return; }
+        if (f.indisponivel) { diz('Essa forma não está disponível agora 😕 Escolha outra.'); diz(await msgPag(loja, est)); return; }
+        est.pag = f.id;
+        if (f.id === 'dinheiro') { est.etapa = 'troco'; diz('💵 Vai precisar de troco? Responda *pra quanto* (ex: 100) ou *0* se não precisa.\n\n' + AVISO_PAG.dinheiro); return; }
+        return irResumo(loja, est, diz);
+      }
+      case 'troco': {
+        const v = parseFloat(String(t).replace(/[^\d,.]/g, '').replace(',', '.'));
+        est.troco = /^\s*0\s*$/.test(t) || isNaN(v) ? null : r2(v);
+        return irResumo(loja, est, diz);
+      }
+      case 'resumo':
+        if (x === 1) return confirmar(loja, tel, est, diz, pausar);
+        if (x === 2) { est.etapa = 'carrinho'; diz(msgCarrinho(est.carrinho)); return; }
+        if (x === 3) { est.etapa = 'fim'; diz('Pedido cancelado. Quando quiser, é só mandar uma mensagem 😉'); return; }
+        naoEntendi(); diz(est.resumoTxt); return;
+      default:
+        est.etapa = 'menu'; diz(msgMenu(loja));
+    }
+  }
+  async function usarLocalizacao(est, lat, lng, diz) {
+    est.locPendente = null;
+    est.end.lat = lat; est.end.lng = lng; est.end.porLocalizacao = true;
+    const rv = await reverso(lat, lng);
+    if (rv.rua) est.end.rua = est.end.rua || rv.rua;
+    if (rv.bairro) est.end.bairro = est.end.bairro || rv.bairro;
+    if (rv.cidade) est.end.cidade = rv.cidade;
+    est.etapa = 'loc_numero';
+    diz('📍 Localização recebida! ' + (est.end.rua ? '(' + est.end.rua + (est.end.bairro ? ' – ' + est.end.bairro : '') + ')' : '') + '\n\nConfirma o *número* da casa/prédio:' + (est.end.numero ? ' (responda *0* se é ' + est.end.numero + ')' : ''));
+  }
+  async function produto(loja, id) { if (!id) return null; return (await pool.query('SELECT * FROM produtos WHERE id=$1 AND loja_id=$2 AND ativo IS NOT FALSE', [id, loja.id])).rows[0] || null; }
+  async function irCats(loja, est, diz) { const cats = await cardapio(loja); if (!cats.length) { est.etapa = 'menu'; diz('O cardápio ainda está vazio 😕 Peça pelo link: ' + linkDe(loja)); return; } est.etapa = 'cats'; diz(msgCats(cats, (est.carrinho || []).length)); }
+  async function reenviar(loja, est, diz) { if (est.etapa === 'menu' || est.etapa === 'novo') { est.etapa = 'menu'; diz(msgMenu(loja)); } else if (est.etapa === 'carrinho') diz(msgCarrinho(est.carrinho)); else if (est.etapa === 'resumo' && est.resumoTxt) diz(est.resumoTxt); }
+  const msgTipo = () => 'É *casa* ou *apartamento*?\n' + n(1) + 'Casa\n' + n(2) + 'Apartamento / condomínio';
+  const msgLoc = (antes) => (antes ? antes + '\n\n' : '') + '📍 Pode me mandar sua *localização*? Toque no 📎 *clipe* > *Localização* > *Localização atual*.\n\nSe não conseguir, responda *9* que eu chamo a loja.';
+  function msgSalvos(ops) { return '📍 Onde vamos entregar?\n\n' + ops.map((e, i) => n(i + 1) + textoEnd(e) + (e.ultimo ? ' (último pedido)' : '')).join('\n') + '\n' + n(ops.length + 1) + 'Outro endereço'; }
+  async function iniciarEndereco(loja, tel, est, diz) {
+    if (!(est.carrinho || []).length) return irCats(loja, est, diz);
+    if (!est.nome) { const nm = await nomeConhecido(loja, tel); if (nm) est.nome = nm; else { est.etapa = 'nome'; diz('Pra finalizar, qual o seu *nome*?'); return; } }
+    if (est.locPendente) { const lp = est.locPendente; est.end = { cidade: cidadeLoja(loja) }; return usarLocalizacao(est, lp.lat, lp.lng, diz); }
+    const ops = await enderecosSalvos(loja, tel);
+    if (ops.length) { est.salvos = ops; est.etapa = 'end_escolha'; diz(msgSalvos(ops)); return; }
+    est.end = { cidade: cidadeLoja(loja) }; est.etapa = 'rua'; diz('📍 Vamos ao endereço de entrega.\nQual o nome da *rua*?');
+  }
+  function depoisTipo(loja, est, diz) {
+    const e = est.end; e.complemento = e.tipo === 'apto' ? [e.bloco ? 'Bloco ' + e.bloco : '', e.apto ? 'Apto ' + e.apto : ''].filter(Boolean).join(' ') : '';
+    if (e.porLocalizacao) return irPagamento(loja, est, diz);
+    est.etapa = 'ref'; diz('Algum *ponto de referência*? Escreva aqui ou responda *0* pra pular.');
+  }
+  async function msgPag(loja, est) {
+    const total = totalItens(est.carrinho) + (est.teleBase || 0);
+    let disp = { dinheiro_disponivel: true, cartao_aproximacao_disponivel: true };
+    try { disp = await disponibilidadePagamento(loja.username, total); } catch (e) {}
+    est.formas = formasDe(loja).map((id) => ({ id, indisponivel: (id === 'dinheiro' && !disp.dinheiro_disponivel) || (id === 'cartao_aproximacao' && !disp.cartao_aproximacao_disponivel) }));
+    if (!est.formas.length) est.formas = [{ id: 'dinheiro' }];
+    return '💰 Como você vai pagar?\n\n' + est.formas.map((f, i) => n(i + 1) + NOME_PAG[f.id] + (f.indisponivel ? ' (indisponível agora)' : '') + (f.id === 'cartao_credito' || f.id === 'cartao_debito' ? ' – só aproximação' : '')).join('\n');
+  }
+  async function irPagamento(loja, est, diz) {
+    const km = (loja.lat && loja.lng) ? await kmRota(parseFloat(loja.lat), parseFloat(loja.lng), est.end.lat, est.end.lng) : null;
+    est.km = km !== null ? Math.round(km * 10) / 10 : 0;
+    est.teleBase = await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: 'dinheiro' });
+    est.etapa = 'pag'; diz(await msgPag(loja, est));
+  }
+  async function irResumo(loja, est, diz) {
+    est.tele = await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: est.pag });
+    const sub = totalItens(est.carrinho); const subPromo = est.carrinho.reduce((s, i) => s + (i.valido_promocao !== false ? i.preco : 0), 0);
+    est.desconto = 0; est.promo = null;
+    try { const r = await axios.post(urlInterna + '/loja-promocoes/calcular-desconto', { loja_id: loja.id, subtotal: subPromo, forma_pagamento: est.pag, valor_frete: est.tele }, { timeout: 8000 }); est.desconto = r2(r.data && r.data.desconto); est.promo = r.data && r.data.promo ? r.data.promo.nome : null; } catch (e) {}
+    est.produtos = r2(Math.max(0, sub - est.desconto));
+    const total = r2(est.produtos + est.tele);
+    est.resumoTxt = '📝 *Resumo do pedido*\n\n' + linhasCarrinho(est.carrinho) + '\n\n' +
+      (est.desconto > 0 ? '🎉 Promoção' + (est.promo ? ' ' + est.promo : '') + ': -' + reais(est.desconto) + '\n' : '') +
+      'Produtos: ' + reais(est.produtos) + '\n🛵 Entrega: ' + reais(est.tele) + (est.pag === 'cartao_credito' || est.pag === 'cartao_debito' ? ' (ida e volta)' : '') + '\n*Total: ' + reais(total) + '*\n\n' +
+      '👤 ' + (est.nome || '') + '\n📍 ' + textoEnd(est.end) + (est.end.ref ? '\n   Ref.: ' + est.end.ref : '') + '\n' +
+      '💰 ' + NOME_PAG[est.pag] + (est.pag === 'dinheiro' && est.troco ? ' (troco pra ' + reais(est.troco) + ')' : '') + (AVISO_PAG[est.pag] ? '\n' + AVISO_PAG[est.pag] : '') + '\n\n' +
+      n(1) + 'Confirmar pedido\n' + n(2) + 'Alterar itens\n' + n(3) + 'Cancelar';
+    est.etapa = 'resumo'; diz(est.resumoTxt);
+  }
+  async function confirmar(loja, tel, est, diz, pausar) {
+    const e = est.end; const el = enderecoLoja(loja);
+    const itens = est.carrinho.map((i) => '1x ' + i.nome + (i.adicionais && i.adicionais.length ? ' [' + i.adicionais.join(' | ') + ']' : '') + (i.obs ? ' (obs: ' + i.obs + ')' : '') + ' (R$' + (parseFloat(i.preco) || 0).toFixed(2) + ')').join(' | ');
+    const obsPromo = est.desconto > 0 ? ' | 🎉 PROMOÇÃO: ' + (est.promo || 'Promoção') + ' - Desconto R$ ' + est.desconto.toFixed(2) + ' nos produtos (loja arca com o desconto)' : '';
+    const obsEnt = [e.ref ? 'Ref.: ' + e.ref : '', est.pag === 'dinheiro' && est.troco ? 'Troco para ' + reais(est.troco) : '', e.porLocalizacao ? '📍 Localização exata do cliente (mandada pelo WhatsApp, mais certa que o endereço): https://maps.google.com/?q=' + e.lat + ',' + e.lng : '', '🤖 Pedido feito pelo atendente do WhatsApp'].filter(Boolean).join(' | ');
+    const corpo = {
+      loja_user: loja.username, loja_name: loja.name, endereco_coleta: el.texto, bairro_coleta: el.bairro,
+      endereco_entrega: [e.rua, e.numero, e.bairro, e.cidade].filter(Boolean).join(', ') + (e.complemento ? ' - ' + e.complemento : ''),
+      bairro_destino: e.bairro || null, nome_cliente: est.nome || 'Cliente WhatsApp', telefone_cliente: tel, cpf_cliente: null,
+      cod_pedido: 'WA-' + Date.now().toString().slice(-6), cobrar_cliente: 'sim', valor_pedido: est.produtos, valor_produtos: est.produtos,
+      valor_taxa_entrega: est.tele, desconto_promocao: est.desconto || 0, nome_promocao: est.promo || null, distancia: est.km,
+      tipo_pagamento: est.pag, valor_total: est.tele, valor_motoboy: 0, comissao: 0, obs_coleta: 'Itens: ' + itens + obsPromo,
+      obs_entrega_loja: obsEnt, plataforma: 'cardapio', entrega_tipo: 'loja', status: 'pendente', complemento_coleta: null,
+      complemento_entrega: e.complemento || null, coleta_lat: parseFloat(loja.lat) || null, coleta_lng: parseFloat(loja.lng) || null, entrega_lat: e.lat, entrega_lng: e.lng
+    };
+    const chave = loja.username + '|' + fim10(tel);
+    app.locals.atendCriando.add(chave);
+    let pedido;
+    try {
+      const r = await axios.post(urlInterna + '/orders', corpo, { timeout: 30000, validateStatus: () => true });
+      if (r.status >= 300) {
+        const err = (r.data && r.data.error) || ('erro ' + r.status);
+        if (r.status === 409 && (est.pag === 'dinheiro' || est.pag === 'cartao_aproximacao')) { est.etapa = 'pag'; diz('😕 ' + err); diz(await msgPag(loja, est)); return; }
+        diz('😕 Não consegui enviar seu pedido: ' + err + '\nVou chamar um atendente da loja.'); est.etapa = 'fim'; return;
+      }
+      pedido = r.data;
+    } finally { setTimeout(() => app.locals.atendCriando.delete(chave), 60000); }
+    const total = r2((parseFloat(pedido.valor_pedido) || 0) + (parseFloat(pedido.valor_total) || 0));
+    diz('✅ *Pedido #' + pedido.id + ' enviado pra loja!*\nTotal: *' + reais(total) + '*\n\nAssim que a loja aceitar você recebe a confirmação aqui. Obrigado! 😊');
+    if (est.pag === 'pix_direto') {
+      const nome = loja.cobpix_nome || loja.pix_nome; const ch = loja.cobpix_chave;
+      if (ch && nome && ctx.gerarPix) {
+        let cod = null; try { cod = ctx.gerarPix({ chave: ch, nome, cidade: cidadeLoja(loja), valor: total, txid: 'FD' + pedido.id }); } catch (e2) {}
+        if (cod) { diz('💸 *Pagamento no PIX: ' + reais(total) + '*\nRecebedor: *' + nome + '*\nCopie o código abaixo e cole no app do banco, em *Pix Copia e Cola*, ou leia o QR Code.\n\n🧾📎 *IMPORTANTE: depois de pagar, ENVIE O COMPROVANTE AQUI!* 👇'); diz(cod); diz('QR Code do Pix - ' + reais(total), cod); }
+      } else if (loja.pix_key) {
+        diz('💸 *Pagamento no PIX: ' + reais(total) + '*\nChave Pix: *' + loja.pix_key + '*' + (loja.pix_nome ? '\nRecebedor: ' + loja.pix_nome : '') + '\n\n🧾📎 *IMPORTANTE: depois de pagar, ENVIE O COMPROVANTE AQUI!* 👇');
+      } else diz('💸 A loja vai te passar a chave Pix por aqui.');
+    }
+    try { await pool.query('UPDATE orders SET cobpix_enviada=true WHERE id=$1', [pedido.id]); } catch (e3) {} // ja confirmado aqui: o Premium de confirmacao nao manda de novo
+    est.etapa = 'fim'; est.carrinho = []; est.ultimoPedido = pedido.id;
+    pausar('pedido_feito'); // depois do pedido (comprovante, duvidas) quem conversa e a loja
+  }
+
+  return { processar, PRECO_MSG };
+};

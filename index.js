@@ -19,6 +19,7 @@ let _rota = null;
 let _cf = null;
 let _cobpix = null; // Premium Cobranca Pix no WhatsApp (cobranca_pix.js)
 let _msgcli = null; // Premium mensagens pros clientes da loja (mensagens_clientes.js)
+let _atend = null; // Premium atendente do cardapio no WhatsApp (atendente_whatsapp.js)
 
 // Registra um evento de aceite/cancelamento/timeout de motoboy num pedido, para
 // manter o historico completo mesmo quando motoboy_id/motoboy_name do pedido
@@ -5293,6 +5294,7 @@ _rota = require('./rota_ifood')({ app, pool, axios, bot, PORT, ADMIN_ID, sanitiz
 _cf = require('./cardapio_fechado')({ app, pool, axios, sanitize, tokenDe: _tokenDe, adminDe: _adminDe, estadoFuncionamento, configFuncionamento: _configFuncionamento, requisicaoDoAdmin: _requisicaoDoAdmin, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA, confirmarWhatsapp: (o, op) => (_cobpix ? _cobpix.enviarConfirmacao(o, op) : Promise.reject(new Error('Confirmação indisponível.'))) });
 _cobpix = require('./cobranca_pix')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _msgcli = require('./mensagens_clientes')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
+_atend = require('./atendente_whatsapp')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotSecret: _LOJA_BOT_SECRET_ROTA, calcTele: (d) => _freteCheioCalculado(d), disponibilidadePagamento, estadoFuncionamento, configFuncionamento: _configFuncionamento, gerarPix: require('./cobranca_pix').gerarPixCopiaCola, porta: PORT });
 // Testes automatizados (so com FD_TEST=1): acesso aos jobs para simular o tempo
 if (process.env.FD_TEST === '1') global.__fdTest = { autoOffline: checkMotoboyAutoOffline, offlineDiario: checkOfflineDiarioMotoboys, msgDisponivelSecundario: _msgDisponivelSecundario, msgPreparoSecundario: _msgPreparoSecundario, checkLateArrivals, checkAndLaunchOrders, histDisponivel: _histDisponivel, premiacaoRota: _premiacaoRota, rota: () => _rota };
 app.listen(PORT, () => console.log(`FlashDrop backend porta ${PORT}`));
