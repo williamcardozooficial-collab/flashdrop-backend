@@ -8,7 +8,7 @@
 // So com a loja online (cardapio aberto) e so em conversa privada. Se alguem da loja responder pelo celular, ou clicar
 // em "Assumir" no painel, o robo para naquela conversa (30 min, ou ate a loja clicar em "Devolver pro robo"). R$ 0,10 por mensagem enviada pelo robo (7 dias gratis
 // na 1a vez); teto de 40 mensagens cobradas por conversa sem pedido -> passa pra loja.
-const PRECO_MSG = 0.10;
+const PRECO_PIX = 0.50; const PRECO_MSG = 0.10;
 const DIAS_TESTE = 7;
 const TETO_SEM_PEDIDO = 40;
 const PAUSA_MS = 30 * 60 * 1000;
@@ -41,6 +41,10 @@ module.exports = function instalarAtendente(ctx) {
     const qs = [
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_ativo BOOLEAN DEFAULT false',
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_teste_ate BIGINT',
+      "ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_formas VARCHAR(60) DEFAULT 'dinheiro,cartao,pix'",
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS cobpix_teste_ate BIGINT',
+      'ALTER TABLE orders ADD COLUMN IF NOT EXISTS cobpix_enviada BOOLEAN DEFAULT false',
+      'ALTER TABLE orders ADD COLUMN IF NOT EXISTS cobpix_valor NUMERIC(10,2)',
       `CREATE TABLE IF NOT EXISTS atend_sessao (id SERIAL PRIMARY KEY, loja_id INTEGER NOT NULL, telefone VARCHAR(20) NOT NULL, chat_id TEXT,
          estado JSONB DEFAULT '{}', cobradas INTEGER DEFAULT 0, pausado_ate BIGINT DEFAULT 0, motivo_pausa VARCHAR(30),
          atualizado_em BIGINT DEFAULT 0, criado_em TIMESTAMP DEFAULT NOW(), UNIQUE (loja_id, telefone))`
@@ -51,11 +55,17 @@ module.exports = function instalarAtendente(ctx) {
 
   function estadoLoja(u) {
     const t = parseInt(u.atend_teste_ate, 10) || 0; const agora = Date.now();
-    return { ativo: !!u.atend_ativo, em_teste: t > agora, teste_ate: t || null, teste_usado: !!t, dias_teste_restantes: t > agora ? Math.ceil((t - agora) / 86400000) : 0, preco: PRECO_MSG };
+    return { ativo: !!u.atend_ativo, em_teste: t > agora, teste_ate: t || null, teste_usado: !!t, dias_teste_restantes: t > agora ? Math.ceil((t - agora) / 86400000) : 0, preco: PRECO_MSG,
+      formas: formasAtend(u), pix_tem_chave: !!(u.cobpix_chave && u.cobpix_nome), preco_pix: PRECO_PIX };
+  }
+  // Formas que a loja marcou pro robo oferecer: dinheiro, cartao, pix
+  function formasAtend(u) {
+    const v = u.atend_formas === null || u.atend_formas === undefined ? 'dinheiro,cartao,pix' : String(u.atend_formas);
+    return v.split(',').map((x) => x.trim()).filter((x) => ['dinheiro', 'cartao', 'pix'].indexOf(x) !== -1);
   }
   async function lojaDoToken(req, res) {
     const lj = tokenDe(req, 'loja'); if (!lj) { res.status(401).json({ error: 'Faça login de novo na loja.' }); return null; }
-    const r = await pool.query("SELECT id, username, atend_ativo, atend_teste_ate FROM users WHERE id=$1 AND role='loja'", [lj.id]);
+    const r = await pool.query("SELECT id, username, atend_ativo, atend_teste_ate, atend_formas, cobpix_chave, cobpix_nome FROM users WHERE id=$1 AND role='loja'", [lj.id]);
     if (!r.rows.length) { res.status(404).json({ error: 'Loja não encontrada.' }); return null; }
     return r.rows[0];
   }
@@ -69,8 +79,16 @@ module.exports = function instalarAtendente(ctx) {
   app.post('/atendente/config', async (req, res) => {
     try {
       await pronto; const u = await lojaDoToken(req, res); if (!u) return;
-      const ligado = !!(req.body && req.body.ativo);
-      const r = await pool.query('UPDATE users SET atend_ativo=$2, atend_teste_ate=CASE WHEN $2 AND atend_teste_ate IS NULL THEN $3::bigint ELSE atend_teste_ate END WHERE id=$1 RETURNING id, username, atend_ativo, atend_teste_ate', [u.id, ligado, Date.now() + DIAS_TESTE * 86400000]);
+      const b = req.body || {};
+      if (Array.isArray(b.formas)) {
+        const fs = b.formas.map(String).filter((x) => ['dinheiro', 'cartao', 'pix'].indexOf(x) !== -1);
+        if (!fs.length) return res.status(400).json({ error: 'Deixe pelo menos uma forma de pagamento marcada.' });
+        await pool.query('UPDATE users SET atend_formas=$2 WHERE id=$1', [u.id, fs.join(',')]);
+      }
+      let r;
+      if (b.ativo !== undefined) {
+        r = await pool.query('UPDATE users SET atend_ativo=$2, atend_teste_ate=CASE WHEN $2 AND atend_teste_ate IS NULL THEN $3::bigint ELSE atend_teste_ate END WHERE id=$1 RETURNING id, username, atend_ativo, atend_teste_ate, atend_formas, cobpix_chave, cobpix_nome', [u.id, !!b.ativo, Date.now() + DIAS_TESTE * 86400000]);
+      } else r = await pool.query('SELECT id, username, atend_ativo, atend_teste_ate, atend_formas, cobpix_chave, cobpix_nome FROM users WHERE id=$1', [u.id]);
       res.json(Object.assign({ ok: true }, estadoLoja(r.rows[0])));
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
@@ -138,7 +156,7 @@ module.exports = function instalarAtendente(ctx) {
 
   // ---------- dados ----------
   async function dadosLoja(lojaRef) {
-    const r = await pool.query("SELECT id, username, name, slug, custom_id, address, lat, lng, credit, loja_online, loja_formas_pagamento, pix_key, pix_nome, cobpix_nome, cobpix_tipo, cobpix_chave, atend_ativo, atend_teste_ate, loja_entrega_modo FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
+    const r = await pool.query("SELECT id, username, name, slug, custom_id, address, lat, lng, credit, loja_online, loja_formas_pagamento, pix_key, pix_nome, cobpix_nome, cobpix_tipo, cobpix_chave, cobpix_teste_ate, atend_ativo, atend_teste_ate, atend_formas, loja_entrega_modo FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
     return r.rows[0] || null;
   }
   async function cardapio(loja) {
@@ -253,7 +271,7 @@ module.exports = function instalarAtendente(ctx) {
   const totalItens = (car) => car.reduce((s, i) => s + (parseFloat(i.preco) || 0), 0);
   function linhasCarrinho(car) { return car.map((i, k) => '• ' + i.nome + (i.adicionais && i.adicionais.length ? ' (' + i.adicionais.map((a) => a.replace(/^[^:]+:\s*/, '').replace(/\s*\(\+R\$[\d.]+\)/, '')).join(', ') + ')' : '') + ' – ' + reais(i.preco) + (i.obs ? '\n   📝 ' + i.obs : '')).join('\n'); }
   const msgCarrinho = (car) => '🛒 *Seu pedido até agora:*\n' + linhasCarrinho(car) + '\n\nTotal dos produtos: *' + reais(totalItens(car)) + '*\n\nO que deseja fazer?\n' + n(1) + 'Adicionar mais produtos\n' + n(2) + 'Finalizar pedido\n' + n(3) + 'Remover um item';
-  const NOME_PAG = { pix_direto: '💸 PIX', dinheiro: '💵 Dinheiro', cartao_credito: '💳 Cartão (maquininha)', cartao_debito: '💳 Cartão (maquininha)', cartao_aproximacao: '💳 Cartão por aproximação' };
+  const NOME_PAG = { pix_direto: '💸 PIX', dinheiro: '💵 Dinheiro', cartao_credito: '💳 Cartão (maquininha)', cartao_debito: '💳 Cartão (maquininha)', cartao_aproximacao: '💳 Cartão por aproximação', cartao: '💳 Cartão (maquininha)' };
   function formasDe(loja) {
     let f = String(loja.loja_formas_pagamento || '').split(',').map((x) => x.trim()).filter(Boolean);
     if (!f.length) f = ['pix', 'dinheiro', 'cartao_credito'];
@@ -506,19 +524,37 @@ module.exports = function instalarAtendente(ctx) {
     const total = totalItens(est.carrinho) + (est.teleBase || 0);
     let disp = { dinheiro_disponivel: true, cartao_aproximacao_disponivel: true };
     try { disp = await disponibilidadePagamento(loja.username, total); } catch (e) {}
-    est.formas = formasDe(loja).map((id) => ({ id, indisponivel: (id === 'dinheiro' && !disp.dinheiro_disponivel) || (id === 'cartao_aproximacao' && !disp.cartao_aproximacao_disponivel) }));
+    const marc = formasAtend(loja); const pixOk = marc.indexOf('pix') !== -1 && await podePix(loja);
+    let ids;
+    if (est.fechado) {
+      // Cardapio fechado: entrega da loja, entao vale o que a loja marcou (dinheiro / cartao na maquininha da loja / pix)
+      ids = marc.filter((x) => x !== 'pix').map((x) => x === 'cartao' ? 'cartao' : x);
+      if (pixOk) ids.push('pix_direto');
+      est.formas = ids.map((id) => ({ id }));
+    } else {
+      ids = formasDe(loja).filter((id) => id !== 'pix_direto' && marc.indexOf(id.indexOf('cartao') === 0 ? 'cartao' : id) !== -1);
+      if (pixOk) ids.push('pix_direto');
+      est.formas = ids.map((id) => ({ id, indisponivel: (id === 'dinheiro' && !disp.dinheiro_disponivel) || (id === 'cartao_aproximacao' && !disp.cartao_aproximacao_disponivel) }));
+    }
     if (!est.formas.length) est.formas = [{ id: 'dinheiro' }];
-    return '💰 Como você vai pagar?\n\n' + est.formas.map((f, i) => n(i + 1) + NOME_PAG[f.id] + (f.indisponivel ? ' (indisponível agora)' : '') + (f.id === 'cartao_credito' || f.id === 'cartao_debito' ? ' – só aproximação' : '')).join('\n');
+    return '💰 Como você vai pagar?\n\n' + est.formas.map((f, i) => n(i + 1) + NOME_PAG[f.id] + (f.indisponivel ? ' (indisponível agora)' : '') + (f.id === 'cartao_credito' || f.id === 'cartao_debito' ? ' – só aproximação' : '') + (f.id === 'pix_direto' ? ' (código Pix aqui no WhatsApp)' : '')).join('\n');
+  }
+  // Pix pelo robo: precisa da chave do Premium de confirmacao e saldo pros R$ 0,50 (ou estar no teste gratis dele)
+  async function podePix(loja) {
+    if (!(loja.cobpix_chave && loja.cobpix_nome && ctx.gerarPix)) return false;
+    if ((parseInt(loja.cobpix_teste_ate, 10) || 0) > Date.now()) return true;
+    const bloq = await Promise.resolve(saldoBloqueadoLoja(loja.username)).then((v) => parseFloat(v) || 0).catch(() => 0);
+    return (parseFloat(loja.credit) || 0) - bloq >= PRECO_PIX;
   }
   async function irPagamento(loja, est, diz) {
     if (est.fechado) {
       // Pedido do cardapio fechado: pagamento combinado com a loja; tele por km (ou a loja informa, se ela marcou "sem valor")
-      est.pag = 'combinar_loja';
+      est.pag = null;
       const km0 = (loja.lat && loja.lng) ? await kmRota(parseFloat(loja.lat), parseFloat(loja.lng), est.end.lat, est.end.lng) : null;
       est.km = km0 !== null ? Math.round(km0 * 10) / 10 : 0;
       est.semValorEntrega = loja.loja_entrega_modo === 'sem_valor';
       est.teleBase = est.semValorEntrega ? 0 : await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: 'dinheiro' });
-      return irResumo(loja, est, diz);
+      est.etapa = 'pag'; diz(await msgPag(loja, est)); return;
     }
     const km = (loja.lat && loja.lng) ? await kmRota(parseFloat(loja.lat), parseFloat(loja.lng), est.end.lat, est.end.lng) : null;
     est.km = km !== null ? Math.round(km * 10) / 10 : 0;
@@ -536,7 +572,7 @@ module.exports = function instalarAtendente(ctx) {
       (est.desconto > 0 ? '🎉 Promoção' + (est.promo ? ' ' + est.promo : '') + ': -' + reais(est.desconto) + '\n' : '') +
       'Produtos: ' + reais(est.produtos) + '\n🛵 Entrega: ' + (est.fechado && est.semValorEntrega ? 'a loja vai te informar' : reais(est.tele)) + (est.pag === 'cartao_credito' || est.pag === 'cartao_debito' ? ' (ida e volta)' : '') + '\n*Total: ' + reais(total) + (est.fechado && est.semValorEntrega ? ' + entrega' : '') + '*\n\n' +
       '👤 ' + (est.nome || '') + '\n📍 ' + textoEnd(est.end) + (est.end.ref ? '\n   Ref.: ' + est.end.ref : '') + '\n' +
-      '💰 ' + (est.pag === 'combinar_loja' ? 'Forma de pagamento: combinar com a loja' : NOME_PAG[est.pag]) + (est.pag === 'dinheiro' && est.troco ? ' (troco pra ' + reais(est.troco) + ')' : '') + (AVISO_PAG[est.pag] ? '\n' + AVISO_PAG[est.pag] : '') + '\n\n' +
+      '💰 ' + (est.pag === 'combinar_loja' ? 'Forma de pagamento: combinar com a loja' : NOME_PAG[est.pag]) + (est.pag === 'dinheiro' && est.troco ? ' (troco pra ' + reais(est.troco) + ')' : '') + (AVISO_PAG[est.pag] && !est.fechado ? '\n' + AVISO_PAG[est.pag] : '') + '\n\n' +
       n(1) + 'Confirmar pedido\n' + n(2) + 'Alterar itens\n' + n(3) + 'Cancelar';
     est.etapa = 'resumo'; diz(est.resumoTxt);
   }
@@ -544,14 +580,14 @@ module.exports = function instalarAtendente(ctx) {
     const e = est.end; const el = enderecoLoja(loja);
     const itens = est.carrinho.map((i) => '1x ' + i.nome + (i.adicionais && i.adicionais.length ? ' [' + i.adicionais.join(' | ') + ']' : '') + (i.obs ? ' (obs: ' + i.obs + ')' : '') + ' (R$' + (parseFloat(i.preco) || 0).toFixed(2) + ')').join(' | ');
     const obsPromo = est.desconto > 0 ? ' | 🎉 PROMOÇÃO: ' + (est.promo || 'Promoção') + ' - Desconto R$ ' + est.desconto.toFixed(2) + ' nos produtos (loja arca com o desconto)' : '';
-    const obsEnt = [e.ref ? 'Ref.: ' + e.ref : '', est.pag === 'dinheiro' && est.troco ? 'Troco para ' + reais(est.troco) : '', e.porLocalizacao ? '📍 Localização exata do cliente (mandada pelo WhatsApp, mais certa que o endereço): https://maps.google.com/?q=' + e.lat + ',' + e.lng : '', '🤖 Pedido feito pelo atendente do WhatsApp'].filter(Boolean).join(' | ');
+    const obsEnt = [est.fechado && est.pag ? '💰 Cliente vai pagar: ' + (NOME_PAG[est.pag] || est.pag).replace(/^\S+\s/, '') + (est.pag === 'pix_direto' ? ' (código Pix mandado pelo robô)' : '') : '', e.ref ? 'Ref.: ' + e.ref : '', est.pag === 'dinheiro' && est.troco ? 'Troco para ' + reais(est.troco) : '', e.porLocalizacao ? '📍 Localização exata do cliente (mandada pelo WhatsApp, mais certa que o endereço): https://maps.google.com/?q=' + e.lat + ',' + e.lng : '', '🤖 Pedido feito pelo atendente do WhatsApp'].filter(Boolean).join(' | ');
     const corpo = {
       loja_user: loja.username, loja_name: loja.name, endereco_coleta: el.texto, bairro_coleta: el.bairro,
       endereco_entrega: [e.rua, e.numero, e.bairro, e.cidade].filter(Boolean).join(', ') + (e.complemento ? ' - ' + e.complemento : ''),
       bairro_destino: e.bairro || null, nome_cliente: est.nome || 'Cliente WhatsApp', telefone_cliente: tel, cpf_cliente: null,
       cod_pedido: 'WA-' + Date.now().toString().slice(-6), cobrar_cliente: 'sim', valor_pedido: est.produtos, valor_produtos: est.produtos,
       valor_taxa_entrega: est.tele, desconto_promocao: est.desconto || 0, nome_promocao: est.promo || null, distancia: est.km,
-      tipo_pagamento: est.pag, valor_total: est.tele, valor_motoboy: 0, comissao: 0, obs_coleta: 'Itens: ' + itens + obsPromo,
+      tipo_pagamento: est.fechado ? 'combinar_loja' : est.pag, valor_total: est.tele, valor_motoboy: 0, comissao: 0, obs_coleta: 'Itens: ' + itens + obsPromo,
       obs_entrega_loja: obsEnt, plataforma: 'cardapio', entrega_tipo: 'loja', status: 'pendente', complemento_coleta: null,
       complemento_entrega: e.complemento || null, coleta_lat: parseFloat(loja.lat) || null, coleta_lng: parseFloat(loja.lng) || null, entrega_lat: e.lat, entrega_lng: e.lng
     };
@@ -567,27 +603,34 @@ module.exports = function instalarAtendente(ctx) {
       }
       pedido = r.data;
     } finally { setTimeout(() => app.locals.atendCriando.delete(chave), 60000); }
-    if (pedido && pedido.so_cardapio) {
-      diz('✅ *Pedido #' + pedido.id + ' enviado pra loja!*\n\nAssim que a loja aceitar, ela confirma aqui com você ' + (est.semValorEntrega ? 'o valor da entrega e ' : '') + 'a forma de pagamento. Obrigado! 😊');
-      try { await pool.query('UPDATE orders SET cobpix_enviada=true WHERE id=$1', [pedido.id]); } catch (e3) {}
-      est.etapa = 'fim'; est.carrinho = []; est.ultimoPedido = pedido.id;
-      pausar('pedido_feito');
-      return;
-    }
-    const total = r2((parseFloat(pedido.valor_pedido) || 0) + (parseFloat(pedido.valor_total) || 0));
-    diz('✅ *Pedido #' + pedido.id + ' enviado pra loja!*\nTotal: *' + reais(total) + '*\n\nAssim que a loja aceitar você recebe a confirmação aqui. Obrigado! 😊');
+    const so = !!(pedido && pedido.so_cardapio);
+    const valorPix = so ? r2((est.produtos || 0) + (est.semValorEntrega ? 0 : (est.tele || 0))) : r2((parseFloat(pedido.valor_pedido) || 0) + (parseFloat(pedido.valor_total) || 0));
+    if (so) diz('✅ *Pedido #' + pedido.id + ' enviado pra loja!*\n\nAssim que a loja aceitar, ela confirma aqui com você' + (est.semValorEntrega ? ' o valor da entrega' : '') + '. Obrigado! 😊');
+    else diz('✅ *Pedido #' + pedido.id + ' enviado pra loja!*\nTotal: *' + reais(valorPix) + '*\n\nAssim que a loja aceitar você recebe a confirmação aqui. Obrigado! 😊');
     if (est.pag === 'pix_direto') {
-      const nome = loja.cobpix_nome || loja.pix_nome; const ch = loja.cobpix_chave;
-      if (ch && nome && ctx.gerarPix) {
-        let cod = null; try { cod = ctx.gerarPix({ chave: ch, nome, cidade: cidadeLoja(loja), valor: total, txid: 'FD' + pedido.id }); } catch (e2) {}
-        if (cod) { diz('💸 *Pagamento no PIX: ' + reais(total) + '*\nRecebedor: *' + nome + '*\nCopie o código abaixo e cole no app do banco, em *Pix Copia e Cola*, ou leia o QR Code.\n\n🧾📎 *IMPORTANTE: depois de pagar, ENVIE O COMPROVANTE AQUI!* 👇'); diz(cod); diz('QR Code do Pix - ' + reais(total), cod); }
-      } else if (loja.pix_key) {
-        diz('💸 *Pagamento no PIX: ' + reais(total) + '*\nChave Pix: *' + loja.pix_key + '*' + (loja.pix_nome ? '\nRecebedor: ' + loja.pix_nome : '') + '\n\n🧾📎 *IMPORTANTE: depois de pagar, ENVIE O COMPROVANTE AQUI!* 👇');
+      const nome = loja.cobpix_nome; const ch = loja.cobpix_chave;
+      let cod = null; try { cod = ctx.gerarPix({ chave: ch, nome, cidade: cidadeLoja(loja), valor: valorPix, txid: 'FD' + pedido.id }); } catch (e2) {}
+      if (cod) {
+        diz('💸 *Pagamento no PIX: ' + reais(valorPix) + '*' + (so && est.semValorEntrega ? ' (produtos; a entrega a loja te informa)' : '') + '\nRecebedor: *' + nome + '*\nCopie o código abaixo e cole no app do banco, em *Pix Copia e Cola*, ou leia o QR Code.\n\n🧾📎 *IMPORTANTE: depois de pagar, ENVIE O COMPROVANTE AQUI nesta conversa!* 👇');
+        diz(cod); diz('QR Code do Pix - ' + reais(valorPix), cod);
+        await cobrarPix(loja, pedido.id, valorPix);
       } else diz('💸 A loja vai te passar a chave Pix por aqui.');
     }
     try { await pool.query('UPDATE orders SET cobpix_enviada=true WHERE id=$1', [pedido.id]); } catch (e3) {} // ja confirmado aqui: o Premium de confirmacao nao manda de novo
     est.etapa = 'fim'; est.carrinho = []; est.ultimoPedido = pedido.id;
     pausar('pedido_feito'); // depois do pedido (comprovante, duvidas) quem conversa e a loja
+  }
+
+  // Cobra os R$ 0,50 do Pix mandado pelo robo (mesma cobranca da Confirmacao Premium; gratis no teste dela)
+  async function cobrarPix(loja, pedidoId, valor) {
+    try {
+      await pool.query('UPDATE orders SET cobpix_enviada=true, cobpix_valor=$2 WHERE id=$1', [pedidoId, valor]);
+      if ((parseInt(loja.cobpix_teste_ate, 10) || 0) > Date.now()) return;
+      await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2', [PRECO_PIX, loja.id]);
+      await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao) VALUES ($1,$2,$3,$4)', [loja.id, 'premium_confirmacao_whatsapp', PRECO_PIX, 'Pix no WhatsApp (atendente) - Pedido #' + pedidoId]);
+      await pool.query('UPDATE platform_wallet SET balance = balance + $1, total_ganho = total_ganho + $1, updated_at=NOW() WHERE id=1', [PRECO_PIX]);
+      await pool.query('INSERT INTO platform_events (tipo, valor, descricao, order_id) VALUES ($1,$2,$3,$4)', ['receita_premium_confirmacao_whatsapp', PRECO_PIX, 'Pix WhatsApp (atendente) - Pedido #' + pedidoId + ' (' + (loja.name || loja.username) + ')', pedidoId]);
+    } catch (e) { console.error('[ATENDENTE] cobrança Pix pedido #' + pedidoId + ':', e.message); }
   }
 
   return { processar, PRECO_MSG };
