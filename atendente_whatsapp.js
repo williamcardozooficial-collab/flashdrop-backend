@@ -322,19 +322,19 @@ module.exports = function instalarAtendente(ctx) {
     let m = null; varsDe(p).forEach((g) => g.opcoes.forEach((o) => { const x = parseFloat(o.preco); if (x > 0 && (m === null || x < m)) m = x; }));
     return m !== null ? 'a partir de ' + reais(m) : '';
   }
-  const msgProds = (cat) => '*' + cat.nome + '*\n\n' + cat.prods.map((p, i) => n(i + 1) + nomeProd(p) + (precoProd(p) ? ' – ' + precoProd(p) : '')).join('\n') + '\n\n' + n(0) + 'Voltar às categorias';
+  const msgProds = (cat) => '*' + String(cat.nome).toUpperCase() + '*\n\n' + cat.prods.map((p, i) => n(i + 1) + nomeProd(p) + (precoProd(p) ? ' – ' + precoProd(p) : '')).join('\n') + '\n\n' + n(0) + 'Voltar às categorias';
   function msgGrupo(p, g) {
     const max = parseInt(g.qtd, 10) || 0;
     const regra = g.obrigatorio ? (max === 1 ? 'Escolha 1 (obrigatório)' : 'Obrigatório' + (max > 1 ? ', escolha até ' + max : ', escolha quantas quiser')) : (max === 1 ? 'Opcional, escolha 1' : 'Opcional' + (max > 1 ? ', escolha até ' + max : ', escolha quantas quiser'));
-    return '*' + nomeProd(p) + '*\n' + g.nome + ' – ' + regra + (max !== 1 ? ' (ex: 1 e 3)' : '') + '\n\n' + g.opcoes.map((o, i) => n(i + 1) + o.nome + (parseFloat(o.preco) > 0 ? ' (+' + reais(o.preco) + ')' : '')).join('\n') + (g.obrigatorio ? '' : '\n' + n(0) + 'Nenhum, continuar');
+    return '*' + nomeProd(p).toUpperCase() + '*\n' + g.nome + ' – ' + regra + (max !== 1 ? ' (ex: 1 e 3)' : '') + '\n\n' + g.opcoes.map((o, i) => n(i + 1) + o.nome + (parseFloat(o.preco) > 0 ? ' (+' + reais(o.preco) + ')' : '')).join('\n') + (g.obrigatorio ? '' : '\n' + n(0) + 'Nenhum, continuar');
   }
   // Todos os adicionais numa mensagem so, numerados em sequencia (1, 2, 3... atravessando os grupos)
   function regraGrupo(g) { const max = parseInt(g.qtd, 10) || 0; return g.obrigatorio ? (max === 1 ? 'obrigatório, escolha 1' : 'obrigatório' + (max > 1 ? ', até ' + max : '')) : (max === 1 ? 'opcional, até 1' : 'opcional' + (max > 1 ? ', até ' + max : '')); }
   function mapaAdic(gs) { const m = []; gs.forEach((g, gi) => g.opcoes.forEach((o, oi) => m.push({ gi, oi, o }))); return m; }
   function msgAdic(p, gs) {
     const m = mapaAdic(gs); let k = 0;
-    let txt = '*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n';
-    gs.forEach((g) => { txt += '\n*' + g.nome + '* (' + regraGrupo(g) + ')\n' + g.opcoes.map((o) => { k++; return n(k) + o.nome + (parseFloat(o.preco) > 0 ? ' +' + reais(o.preco) : ''); }).join('\n') + '\n'; });
+    let txt = '*' + nomeProd(p).toUpperCase() + '* – ' + reais(p.preco) + '\n';
+    gs.forEach((g) => { txt += '\n*' + String(g.nome).toUpperCase() + '* (' + regraGrupo(g) + ')\n' + g.opcoes.map((o) => { k++; return n(k) + o.nome + (parseFloat(o.preco) > 0 ? ' +' + reais(o.preco) : ''); }).join('\n') + '\n'; });
     // exemplo montado com as opcoes de verdade
     const ex = []; const exNomes = [];
     gs.forEach((g, gi) => {
@@ -370,8 +370,8 @@ module.exports = function instalarAtendente(ctx) {
     for (let gi = 0; gi < gs.length; gi++) {
       const g = gs[gi]; const max = parseInt(g.qtd, 10) || 0;
       const tot = Object.values(cont[gi]).reduce((a, b) => a + b, 0);
-      if (g.obrigatorio && tot === 0) return { erro: 'Faltou escolher em *' + g.nome + '* (obrigatório) 😉 Responda de novo com todos os números.' };
-      if (max > 0 && tot > max) return { erro: 'Em *' + g.nome + '* dá pra escolher até ' + max + ' 😉 Responda de novo.' };
+      if (g.obrigatorio && tot === 0) return { erro: 'Faltou escolher em *' + String(g.nome).toUpperCase() + '* (obrigatório) 😉 Responda de novo com todos os números.' };
+      if (max > 0 && tot > max) return { erro: 'Em *' + String(g.nome).toUpperCase() + '* dá pra escolher até ' + max + ' 😉 Responda de novo.' };
     }
     let extra = 0; const ad = [];
     gs.forEach((g, gi) => Object.keys(cont[gi]).map(Number).sort((a, b) => a - b).forEach((oi) => {
@@ -514,7 +514,7 @@ module.exports = function instalarAtendente(ctx) {
         est.atual = { id: p.id, gi: 0, escolhas: [] };
         const gs = varsDe(p);
         if (gs.length) { est.etapa = 'adic'; diz(msgAdic(p, gs)); return; }
-        est.etapa = 'obs'; diz('*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n\nAlguma observação? (ex: sem cebola)\nEscreva aqui ou responda 0️⃣ pra pular.'); return;
+        est.etapa = 'obs'; diz('*' + nomeProd(p).toUpperCase() + '* – ' + reais(p.preco) + '\n\nAlguma observação? (ex: sem cebola)\nEscreva aqui ou responda 0️⃣ pra pular.'); return;
       }
       case 'adic': {
         const p = await produto(loja, est.atual && est.atual.id); if (!p) return irCats(loja, est, diz);
@@ -565,7 +565,7 @@ module.exports = function instalarAtendente(ctx) {
         est.atual = { id: p.id, gi: 0, escolhas: [] };
         const gs = varsDe(p);
         if (gs.length) { est.etapa = 'adic'; diz(msgAdic(p, gs)); return; }
-        est.etapa = 'obs'; diz('*' + nomeProd(p) + '* – ' + reais(p.preco) + '\n\nAlguma observação?\nEscreva aqui ou responda 0️⃣ pra pular.'); return;
+        est.etapa = 'obs'; diz('*' + nomeProd(p).toUpperCase() + '* – ' + reais(p.preco) + '\n\nAlguma observação?\nEscreva aqui ou responda 0️⃣ pra pular.'); return;
       }
       case 'remover':
         if (x && est.carrinho[x - 1]) { const r = est.carrinho.splice(x - 1, 1)[0]; diz('🗑️ Removido: ' + r.nome); }
@@ -692,7 +692,7 @@ module.exports = function instalarAtendente(ctx) {
     // Confere a rua/bairro que o mapa achou (o pino vale pra tele; o nome do bairro fica como o cliente diz)
     if (!est.end.rua) { est.etapa = 'loc_rua'; diz('📍 Localização recebida!\n\nQual o nome da sua *rua*?'); return; }
     est.etapa = 'loc_conf';
-    diz('📍 Localização recebida! Ela bate na *' + est.end.rua + '*' + (est.end.bairro ? ', bairro *' + est.end.bairro + '*' : '') + '.\n\n_Obs: às vezes o mapa mostra outro nome de bairro. O importante é a *rua* estar certa_ 😉\n\nEstá certo?\n' + n(1) + 'Sim, está certo\n' + n(2) + 'A rua está errada\n' + n(3) + 'O bairro é outro');
+    diz('📍 Localização recebida! Ela bate na *' + String(est.end.rua).toUpperCase() + '*' + (est.end.bairro ? ', bairro *' + String(est.end.bairro).toUpperCase() + '*' : '') + '.\n\n_Obs: às vezes o mapa mostra outro nome de bairro. O importante é a *rua* estar certa_ 😉\n\nEstá certo?\n' + n(1) + 'Sim, está certo\n' + n(2) + 'A rua está errada\n' + n(3) + 'O bairro é outro');
   }
   // Sugestao antes de finalizar (a loja liga e escolhe a categoria/produtos): oferece uma vez por pedido,
   // e nao oferece se o cliente ja pegou algo daquela categoria/daqueles produtos
