@@ -226,6 +226,26 @@ module.exports = function instalarAtendente(ctx) {
       return { rua: a.road || a.pedestrian || a.street || '', bairro: a.suburb || a.neighbourhood || a.city_district || a.quarter || '', cidade: a.city || a.town || a.village || a.municipality || '', numero: a.house_number || '' };
     } catch (e) { return {}; }
   }
+  // Coordenada da loja: a salva no cadastro; sem ela, acha pelo endereco da loja (igual o cardapio online faz)
+  const cacheCoordLoja = new Map();
+  async function coordLoja(loja) {
+    const la = parseFloat(loja.lat), lo = parseFloat(loja.lng);
+    if (isFinite(la) && isFinite(lo) && la !== 0 && lo !== 0) return { lat: la, lng: lo };
+    const c = cacheCoordLoja.get(loja.id); if (c && Date.now() - c.em < 6 * 3600000) return c.v;
+    const e = enderecoLoja(loja); let v = null;
+    if (e.texto) { const g = await geocodificar(e.texto + ', Brasil'); if (g && isFinite(parseFloat(g.lat))) v = { lat: parseFloat(g.lat), lng: parseFloat(g.lng) }; }
+    if (!v) console.error('[ATENDENTE] loja ' + loja.username + ' sem coordenada e sem endereço localizável: tele vai pelo mínimo');
+    cacheCoordLoja.set(loja.id, { v, em: Date.now() }); return v;
+  }
+  function kmReta(la1, lo1, la2, lo2) { const R = 6371, rad = Math.PI / 180; const a = Math.sin((la2 - la1) * rad / 2) ** 2 + Math.cos(la1 * rad) * Math.cos(la2 * rad) * Math.sin((lo2 - lo1) * rad / 2) ** 2; return 2 * R * Math.asin(Math.sqrt(a)); }
+  // km de moto da loja ate o cliente (rota; se a rota falhar, linha reta x 1,3)
+  async function kmEntrega(loja, est) {
+    const L = await coordLoja(loja); const la = parseFloat(est.end && est.end.lat), lo = parseFloat(est.end && est.end.lng);
+    if (!L || !isFinite(la) || !isFinite(lo)) { console.error('[ATENDENTE] tele sem km (loja ' + loja.username + (L ? '' : ' sem coordenada') + (isFinite(la) ? '' : ', cliente sem coordenada') + ')'); return { km: 0, L }; }
+    let km = await kmRota(L.lat, L.lng, la, lo);
+    if (km === null) km = kmReta(L.lat, L.lng, la, lo) * 1.3;
+    est.coordLoja = L; return { km: Math.round(km * 10) / 10, L };
+  }
   async function kmRota(la1, lo1, la2, lo2) {
     try {
       const r = await axios.get('https://router.project-osrm.org/route/v1/driving/' + lo1 + ',' + la1 + ';' + lo2 + ',' + la2, { params: { overview: 'false' }, timeout: 10000 });
@@ -591,14 +611,12 @@ module.exports = function instalarAtendente(ctx) {
     if (est.fechado) {
       // Pedido do cardapio fechado: pagamento combinado com a loja; tele por km (ou a loja informa, se ela marcou "sem valor")
       est.pag = null;
-      const km0 = (loja.lat && loja.lng) ? await kmRota(parseFloat(loja.lat), parseFloat(loja.lng), est.end.lat, est.end.lng) : null;
-      est.km = km0 !== null ? Math.round(km0 * 10) / 10 : 0;
+      est.km = (await kmEntrega(loja, est)).km;
       est.semValorEntrega = loja.loja_entrega_modo === 'sem_valor';
       est.teleBase = est.semValorEntrega ? 0 : await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: 'dinheiro' });
       est.etapa = 'pag'; diz(await msgPag(loja, est)); return;
     }
-    const km = (loja.lat && loja.lng) ? await kmRota(parseFloat(loja.lat), parseFloat(loja.lng), est.end.lat, est.end.lng) : null;
-    est.km = km !== null ? Math.round(km * 10) / 10 : 0;
+    est.km = (await kmEntrega(loja, est)).km;
     est.teleBase = await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: 'dinheiro' });
     est.etapa = 'pag'; diz(await msgPag(loja, est));
   }
@@ -630,7 +648,7 @@ module.exports = function instalarAtendente(ctx) {
       valor_taxa_entrega: est.tele, desconto_promocao: est.desconto || 0, nome_promocao: est.promo || null, distancia: est.km,
       tipo_pagamento: est.fechado ? 'combinar_loja' : est.pag, valor_total: est.tele, valor_motoboy: 0, comissao: 0, obs_coleta: 'Itens: ' + itens + obsPromo,
       obs_entrega_loja: obsEnt, plataforma: 'cardapio', entrega_tipo: 'loja', status: 'pendente', complemento_coleta: null,
-      complemento_entrega: e.complemento || null, coleta_lat: parseFloat(loja.lat) || null, coleta_lng: parseFloat(loja.lng) || null, entrega_lat: e.lat, entrega_lng: e.lng
+      complemento_entrega: e.complemento || null, coleta_lat: (est.coordLoja && est.coordLoja.lat) || parseFloat(loja.lat) || null, coleta_lng: (est.coordLoja && est.coordLoja.lng) || parseFloat(loja.lng) || null, entrega_lat: e.lat, entrega_lng: e.lng
     };
     const chave = loja.username + '|' + fim10(tel);
     app.locals.atendCriando.add(chave);
