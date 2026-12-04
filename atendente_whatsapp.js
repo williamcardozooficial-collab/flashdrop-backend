@@ -476,7 +476,7 @@ module.exports = function instalarAtendente(ctx) {
     const naoEntendi = (prompt) => diz('Não entendi 😅 ' + (prompt || 'Responda com o número da opção.'));
     if (msg.tipo !== 'chat' && msg.tipo !== 'location') { diz('Por aqui eu entendo só texto e números 😉'); return reenviar(loja, est, diz); }
     if (msg.tipo === 'location' && est.etapa !== 'loc' && est.etapa !== 'conf_loc' && est.etapa !== 'conf_loc_env') {
-      if (['rua', 'numero', 'bairro', 'ref', 'end_escolha', 'tipo', 'tem_bloco', 'bloco', 'apto'].indexOf(est.etapa) !== -1) { est.end = est.end || { cidade: cidadeLoja(loja) }; est.etapa = 'loc'; }
+      if (['rua', 'numero', 'bairro', 'ref', 'end_escolha', 'tipo', 'tem_bloco', 'bloco', 'apto', 'loc_conf', 'loc_rua', 'loc_bairro', 'loc_numero'].indexOf(est.etapa) !== -1) { est.end = est.end || { cidade: cidadeLoja(loja) }; est.etapa = 'loc'; }
       else { est.locPendente = { lat: msg.lat, lng: msg.lng }; diz('📍 Guardei sua localização pra entrega 😉'); return reenviar(loja, est, diz); }
     }
     if (/^menu$/i.test(t)) { est.etapa = 'menu'; diz(msgMenu(loja)); return; }
@@ -638,6 +638,17 @@ module.exports = function instalarAtendente(ctx) {
         if (x === 9) { diz('👍 Já chamei um atendente da loja pra te ajudar com o endereço. Aguarde um pouquinho!'); pausar('atendente'); est.etapa = 'fim'; return; }
         diz(msgLoc()); return;
       }
+      case 'loc_conf':
+        if (x === 1) { est.etapa = 'loc_numero'; diz(msgNumeroLoc(est)); return; }
+        if (x === 2) { est.etapa = 'loc_rua'; diz('Qual o nome certo da sua *rua*?'); return; }
+        if (x === 3) { est.etapa = 'loc_bairro'; diz('Qual o nome do seu *bairro*?'); return; }
+        naoEntendi(); diz('A rua e o bairro estão certos?\n' + n(1) + 'Sim, está certo\n' + n(2) + 'A rua está errada\n' + n(3) + 'O bairro é outro'); return;
+      case 'loc_rua':
+        if (t.length < 3) { diz('Qual o nome da sua *rua*?'); return; }
+        est.end.rua = t.slice(0, 120); est.etapa = 'loc_numero'; diz(msgNumeroLoc(est)); return;
+      case 'loc_bairro':
+        if (t.length < 2) { diz('Qual o nome do seu *bairro*?'); return; }
+        est.end.bairro = t.slice(0, 80); est.etapa = 'loc_numero'; diz(msgNumeroLoc(est)); return;
       case 'loc_numero':
         if (!t) return;
         if (!(/^\s*0\s*$/.test(t) && est.end.numero)) est.end.numero = t.slice(0, 15);
@@ -670,6 +681,7 @@ module.exports = function instalarAtendente(ctx) {
     est.etapa = 'conf_loc';
     diz('📍 Seu endereço deu *neste ponto do mapa* 👇\n' + textoEnd(est.end) + '\n\nEstá certo?\n' + n(1) + 'Sim, está certo\n' + n(2) + 'Não, vou mandar minha localização', null, { lat: est.end.lat, lng: est.end.lng, nome: textoEnd(est.end).slice(0, 80) });
   }
+  const msgNumeroLoc = (est) => '👍 Certo! Qual o *número* da casa/prédio?' + (est.end.numero ? ' (responda 0️⃣ se é ' + est.end.numero + ')' : '');
   async function usarLocalizacao(est, lat, lng, diz) {
     est.locPendente = null;
     est.end.lat = lat; est.end.lng = lng; est.end.porLocalizacao = true;
@@ -677,8 +689,10 @@ module.exports = function instalarAtendente(ctx) {
     if (rv.rua) est.end.rua = est.end.rua || rv.rua;
     if (rv.bairro) est.end.bairro = est.end.bairro || rv.bairro;
     if (rv.cidade) est.end.cidade = rv.cidade;
-    est.etapa = 'loc_numero';
-    diz('📍 Localização recebida! ' + (est.end.rua ? '(' + est.end.rua + (est.end.bairro ? ' – ' + est.end.bairro : '') + ')' : '') + '\n\nConfirma o *número* da casa/prédio:' + (est.end.numero ? ' (responda 0️⃣ se é ' + est.end.numero + ')' : ''));
+    // Confere a rua/bairro que o mapa achou (o pino vale pra tele; o nome do bairro fica como o cliente diz)
+    if (!est.end.rua) { est.etapa = 'loc_rua'; diz('📍 Localização recebida!\n\nQual o nome da sua *rua*?'); return; }
+    est.etapa = 'loc_conf';
+    diz('📍 Localização recebida! Ela bate na *' + est.end.rua + '*' + (est.end.bairro ? ', bairro *' + est.end.bairro + '*' : '') + '.\n\nEstá certo?\n' + n(1) + 'Sim, está certo\n' + n(2) + 'A rua está errada\n' + n(3) + 'O bairro é outro');
   }
   // Sugestao antes de finalizar (a loja liga e escolhe a categoria/produtos): oferece uma vez por pedido,
   // e nao oferece se o cliente ja pegou algo daquela categoria/daqueles produtos
