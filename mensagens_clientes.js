@@ -2,16 +2,16 @@
 // ===== PREMIUM: MENSAGENS PARA OS CLIENTES CADASTRADOS DA LOJA (R$ 0,20 por mensagem enviada) =====
 // Tipos: "ausente" (cliente que ja pediu e esta ha X dias sem pedir), "nunca" (cadastrado ha X dias e nunca pediu)
 // e "promo" (a loja escreve e manda/agenda para os clientes marcados - por padrao todos).
-// Texto do sistema ou da loja, com {nome} {dias} {loja} {cardapio}. Sempre termina com "Responda SAIR...".
+// Texto do sistema ou da loja, com {nome} {dias} {loja} {cardapio}. Sempre termina com "Nao quer mais receber? E so avisar a loja".
 // Envio pelo robo do WhatsApp da loja, uma por vez com intervalo aleatorio de 1 a 30s (sem padrao), sem limite por dia, so a partir do horario
 // escolhido e so com a loja online (senao a mensagem espera, sem cobrar). Cada envio: R$ 0,20 do saldo -> lucro no caixa.
-// Mensagem que nao sai em 48h expira sem cobrar. Cliente que responde SAIR nao recebe mais (aviso vem do robo da loja).
+// Mensagem que nao sai em 48h expira sem cobrar. Cliente que pede pra parar: a LOJA marca "Nao enviar" no cadastro (o robo nao le respostas).
 const PRECO_MSG = 0.20;
 const TIPO_EVENTO = 'premium_mensagem_cliente';
 const INTERVALO_MIN_MS = 1000, INTERVALO_MAX_MS = 30 * 1000;
 const intervaloAleatorio = () => INTERVALO_MIN_MS + Math.floor(Math.random() * (INTERVALO_MAX_MS - INTERVALO_MIN_MS + 1));
 const EXPIRA_MS = 48 * 3600 * 1000;
-const RODAPE = '\n\n_Responda SAIR para não receber mais mensagens._';
+const RODAPE = '\n\n_Não quer mais receber essas mensagens? É só avisar a loja por aqui._';
 const LINK_CARDAPIO = 'https://flashdrop-frontend-six.vercel.app/cardapio/';
 const TEXTO_SISTEMA = {
   ausente: 'Oi {nome}! 😊 Faz {dias} dias que você não pede na {loja}... Estamos com saudade! 🥺\nBateu a fome? Faça seu pedido aqui: {cardapio}',
@@ -139,16 +139,15 @@ module.exports = function instalarMensagensClientes(ctx) {
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
-  // Robo da loja avisa: cliente respondeu SAIR
-  app.post('/msg-clientes/sair', async (req, res) => {
+  // A loja marca/desmarca "Nao enviar mensagens" num cliente dela (quando o cliente pedir pra parar)
+  app.put('/msg-clientes/cliente/:id', async (req, res) => {
     try {
-      if ((req.headers['x-bot-secret'] || '') !== lojaBotSecret) return res.status(403).json({ error: 'Unauthorized' });
-      await pronto;
-      const b = req.body || {}; const tel = soDig(b.phone); if (tel.length < 10) return res.status(400).json({ error: 'telefone' });
-      const fim = tel.slice(-10);
-      const r = await pool.query("UPDATE clientes_loja c SET msgcli_sair=true FROM users u WHERE u.id=c.loja_id AND (u.username=$1 OR u.id::text=$1) AND right(regexp_replace(c.celular,'\\D','','g'),10)=$2 RETURNING c.id, c.loja_id", [String(b.lojaId || ''), fim]);
-      for (const c of r.rows) await pool.query("UPDATE msgcli_fila SET status='cancelado' WHERE cliente_id=$1 AND status='pendente'", [c.id]);
-      res.json({ ok: true, clientes: r.rows.length });
+      await pronto; const u = await lojaDe(req, res); if (!u) return;
+      const nao = !!(req.body && req.body.nao_enviar);
+      const r = await pool.query('UPDATE clientes_loja SET msgcli_sair=$1 WHERE id=$2 AND loja_id=$3 RETURNING id', [nao, parseInt(req.params.id, 10) || 0, u.id]);
+      if (!r.rows.length) return res.status(404).json({ error: 'Cliente não encontrado.' });
+      if (nao) await pool.query("UPDATE msgcli_fila SET status='cancelado' WHERE cliente_id=$1 AND status='pendente'", [r.rows[0].id]);
+      res.json({ ok: true, nao_enviar: nao });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
