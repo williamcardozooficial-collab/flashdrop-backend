@@ -44,6 +44,12 @@ module.exports = function instalarAtendente(ctx) {
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_formas VARCHAR(60) DEFAULT 'dinheiro,cartao,pix'",
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS cobpix_teste_ate BIGINT',
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_online_desde BIGINT',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS agend_ativo BOOLEAN DEFAULT false',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS preparo_min INTEGER DEFAULT 0',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_horarios_semana TEXT',
+      'ALTER TABLE produtos ADD COLUMN IF NOT EXISTS preparo_min INTEGER',
+      "ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_cardapio_entrega VARCHAR(12) DEFAULT 'flashdrop'",
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_entrega_valor NUMERIC(10,2) DEFAULT 0',
       'ALTER TABLE orders ADD COLUMN IF NOT EXISTS comprovante_em BIGINT',
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_ligado_em BIGINT',
       // Hora em que a loja ficou online (vale pra qualquer lugar que liga a loja): o robo responde so mensagens dai em diante
@@ -212,7 +218,7 @@ module.exports = function instalarAtendente(ctx) {
 
   // ---------- dados ----------
   async function dadosLoja(lojaRef) {
-    const r = await pool.query("SELECT id, username, name, slug, custom_id, address, lat, lng, credit, loja_online, loja_formas_pagamento, pix_key, pix_nome, cobpix_nome, cobpix_tipo, cobpix_chave, cobpix_teste_ate, atend_ativo, atend_teste_ate, atend_formas, atend_sug_ativo, atend_sug_cat, atend_sug_prods, atend_sug_texto, loja_entrega_modo, loja_entrega_valor, loja_cardapio_entrega FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
+    const r = await pool.query("SELECT id, username, name, slug, custom_id, address, lat, lng, credit, loja_online, loja_formas_pagamento, pix_key, pix_nome, cobpix_nome, cobpix_tipo, cobpix_chave, cobpix_teste_ate, atend_ativo, atend_teste_ate, atend_formas, atend_sug_ativo, atend_sug_cat, atend_sug_prods, atend_sug_texto, loja_entrega_modo, loja_entrega_valor, loja_cardapio_entrega, agend_ativo, preparo_min, loja_horarios_semana FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
     return r.rows[0] || null;
   }
   async function cardapio(loja) {
@@ -538,7 +544,7 @@ module.exports = function instalarAtendente(ctx) {
 
     switch (est.etapa) {
       case 'novo':
-        est.etapa = 'menu'; est.carrinho = est.carrinho || []; if (!est.carrinho.length) { est.sugFeita = false; est.telConf = false; est.receber = null; }
+        est.etapa = 'menu'; est.carrinho = est.carrinho || []; if (!est.carrinho.length) { est.sugFeita = false; est.telConf = false; est.receber = null; est.agendado_para = null; est.agFeito = false; }
         diz(msgMenu(loja)); return;
       case 'menu':
         if (x === 1) { diz('🛒 Faça seu pedido pelo nosso cardápio virtual:\n' + linkDe(loja) + '\n\nSe preferir, responda *2* pra pedir por aqui.'); return; }
@@ -705,6 +711,27 @@ module.exports = function instalarAtendente(ctx) {
         if (x === 9) { diz('👍 Já chamei um atendente da loja pra te ajudar com o endereço. Aguarde um pouquinho!'); pausar('atendente'); est.etapa = 'fim'; return; }
         diz(msgLoc()); return;
       }
+      case 'ag_dia': {
+        const d = parseInt((t.match(/\d{1,2}/) || [])[0], 10);
+        if (!(d >= 1 && d <= 31)) { diz('Escreva só o *dia* da entrega, ex: *15*'); return; }
+        est.agDia = d; est.etapa = 'ag_mes'; diz('E o *mês*? Responda o número (ex: *12*) ou o nome (ex: *dezembro*)'); return;
+      }
+      case 'ag_mes': {
+        const mo = mesDe(t);
+        if (!mo) { diz('Não entendi o mês 😅 Responda o número (ex: *12*) ou o nome (ex: *dezembro*)'); return; }
+        const r = diaAgendavel(loja, est, est.agDia, mo);
+        if (r.erro) { est.etapa = 'ag_dia'; diz(r.erro + '\n\nPra qual *dia* então? Escreva só o dia, ex: *15*'); return; }
+        est.agData = r.data; est.agSlots = r.slots; est.etapa = 'ag_hora';
+        diz('🕐 *Qual horário* no dia ' + r.texto + '?\n' + r.slots.map((h, i) => n(i + 1) + h).join('\n')); return;
+      }
+      case 'ag_hora': {
+        const sl = est.agSlots || []; const h = x && sl[x - 1];
+        if (!h) { naoEntendi(); diz('🕐 *Qual horário?*\n' + sl.map((hh, i) => n(i + 1) + hh).join('\n')); return; }
+        const p = est.agData.split('-').map((v) => parseInt(v, 10)); const hm = h.split(':').map((v) => parseInt(v, 10));
+        est.agendado_para = Date.UTC(p[0], p[1] - 1, p[2], hm[0] + 3, hm[1]); est.agFeito = true;
+        diz('📅 Anotado: entrega ' + fmtAg(est.agendado_para) + '!');
+        return iniciarEndereco(loja, tel, est, diz);
+      }
       case 'tel_conf':
         if (x === 1) { est.telConf = true; est.receber = null; return iniciarEndereco(loja, tel, est, diz); }
         if (x === 2) { est.etapa = 'rec_nome'; diz('Qual o *nome* de quem vai receber?'); return; }
@@ -762,6 +789,51 @@ module.exports = function instalarAtendente(ctx) {
     est.etapa = 'conf_loc';
     diz('📍 Seu endereço deu *neste ponto do mapa* 👇\n' + textoEnd(est.end) + '\n\nEstá certo?\n' + n(1) + 'Sim, está certo\n' + n(2) + 'Não, vou mandar minha localização', null, { lat: est.end.lat, lng: est.end.lng, nome: textoEnd(est.end).slice(0, 80) });
   }
+  // ---------- encomendas (agendamento) ----------
+  const MESES = ['janeiro', 'fevereiro', 'marco', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
+  function mesDe(t) {
+    const s0 = String(t || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').trim();
+    const nn = parseInt((s0.match(/\d{1,2}/) || [])[0], 10); if (nn >= 1 && nn <= 12) return nn;
+    const i = MESES.findIndex((m) => s0.indexOf(m.slice(0, 3)) !== -1); return i >= 0 ? i + 1 : 0;
+  }
+  function horariosLoja(loja) { try { const s1 = JSON.parse(loja.loja_horarios_semana || '{}'); return s1 && typeof s1 === 'object' ? s1 : {}; } catch (e) { return {}; } }
+  async function prazoAg(loja, est) {
+    const sch = horariosLoja(loja); if (!Object.keys(sch).some((k) => (sch[k] || []).some((x) => x && x.abertura && x.fechamento))) return -1;
+    let p = loja.agend_ativo ? (parseInt(loja.preparo_min, 10) || 0) : -1;
+    const ids = (est.carrinho || []).map((i) => parseInt(i.id, 10)).filter((v) => v > 0);
+    if (ids.length) { const r = await pool.query('SELECT MAX(preparo_min) m FROM produtos WHERE loja_id=$1 AND id = ANY($2::int[]) AND preparo_min IS NOT NULL', [loja.id, ids]); const m = parseInt(r.rows[0] && r.rows[0].m, 10); if (!isNaN(m) && m > p) p = m; }
+    return p;
+  }
+  const txtPrazo = (m) => (m % 1440 === 0 ? (m / 1440) + (m === 1440 ? ' dia' : ' dias') : m % 60 === 0 ? (m / 60) + (m === 60 ? ' hora' : ' horas') : m + ' minutos');
+  const msgAgDia = (pz) => '📅 *Pra qual dia é a entrega?*' + (pz > 0 ? '\n_(a loja precisa de pelo menos ' + txtPrazo(pz) + ' pra preparar)_' : '') + '\nEscreva só o *dia*, ex: *15*';
+  const DSEM = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
+  function fmtAg(ms) { const b = new Date(ms - 3 * 3600000); return DSEM[b.getUTCDay()] + ' ' + String(b.getUTCDate()).padStart(2, '0') + '/' + String(b.getUTCMonth() + 1).padStart(2, '0') + ' às ' + b.toISOString().slice(11, 16); }
+  function slotsDia(sch, y, mo, d, minimo) {
+    const dow = new Date(Date.UTC(y, mo - 1, d)).getUTCDay(); const out = [];
+    (sch[dow] || []).forEach((x) => {
+      if (!x || !x.abertura || !x.fechamento) return;
+      const fim = x.abertura < x.fechamento ? x.fechamento : '23:59';
+      const a = x.abertura.split(':').map(Number), f = fim.split(':').map(Number);
+      for (let m = Math.ceil((a[0] * 60 + a[1]) / 30) * 30; m <= f[0] * 60 + f[1]; m += 30) {
+        const hm = String(Math.floor(m / 60)).padStart(2, '0') + ':' + String(m % 60).padStart(2, '0');
+        if (Date.UTC(y, mo - 1, d, Math.floor(m / 60) + 3, m % 60) >= minimo && out.indexOf(hm) === -1) out.push(hm);
+      }
+    });
+    return out.sort().slice(0, 30);
+  }
+  function diaAgendavel(loja, est, d, mo) {
+    const sch = horariosLoja(loja); const hoje = new Date(Date.now() - 3 * 3600000);
+    let y = hoje.getUTCFullYear(); if (Date.UTC(y, mo - 1, d) < Date.UTC(y, hoje.getUTCMonth(), hoje.getUTCDate())) y++;
+    const dt = new Date(Date.UTC(y, mo - 1, d)); if (dt.getUTCMonth() !== mo - 1) return { erro: '😅 Essa data não existe.' };
+    if (dt.getTime() - Date.now() > 60 * 86400000) return { erro: '😅 Essa data está muito longe. Escolha uma data nos próximos 60 dias.' };
+    const minimo = Date.now() + (est.agPrazo || 0) * 60000;
+    const sl = slotsDia(sch, y, mo, d, minimo);
+    const texto = DSEM[dt.getUTCDay()] + ' ' + String(d).padStart(2, '0') + '/' + String(mo).padStart(2, '0');
+    if (sl.length) return { data: y + '-' + String(mo).padStart(2, '0') + '-' + String(d).padStart(2, '0'), slots: sl, texto };
+    if (!slotsDia(sch, y, mo, d, 0).length) return { erro: '😕 A loja não entrega na ' + texto + '.' };
+    for (let i = 0; i <= 60; i++) { const x = new Date(Date.UTC(hoje.getUTCFullYear(), hoje.getUTCMonth(), hoje.getUTCDate() + i)); if (slotsDia(sch, x.getUTCFullYear(), x.getUTCMonth() + 1, x.getUTCDate(), minimo).length) return { erro: '😕 A ' + texto + ' é cedo demais: a loja precisa de ' + txtPrazo(est.agPrazo || 0) + ' pra preparar. A primeira data possível é ' + DSEM[x.getUTCDay()] + ' ' + String(x.getUTCDate()).padStart(2, '0') + '/' + String(x.getUTCMonth() + 1).padStart(2, '0') + '.' }; }
+    return { erro: '😕 Não tem horário disponível nessa data.' };
+  }
   const msgTelConf = (tel) => '📞 Quando chegar, o motoboy vai ligar no *' + telTxt(tel) + '*. Está certo?\n' + n(1) + 'Sim, esse número\n' + n(2) + 'Outro número (o pedido é pra outra pessoa)';
   const msgNumeroLoc = (est) => '👍 Certo! Qual o *número* da casa/prédio?' + (est.end.numero ? ' (responda 0️⃣ se é ' + est.end.numero + ')' : '');
   async function usarLocalizacao(est, lat, lng, diz) {
@@ -803,6 +875,12 @@ module.exports = function instalarAtendente(ctx) {
     if (!(est.carrinho || []).length) return irCats(loja, est, diz);
     if (!est.nome) { const nm = await nomeConhecido(loja, tel); if (nm) est.nome = nm; else { est.etapa = 'nome'; diz('Pra finalizar, qual o seu *nome*?'); return; } }
     if (!est.telConf) { est.etapa = 'tel_conf'; diz(msgTelConf(tel)); return; }
+    // Encomenda: pergunta o dia, o mes e o horario antes do endereco
+    if (!est.agendado_para && !est.agFeito) {
+      const pz = await prazoAg(loja, est);
+      if (pz >= 0) { est.agPrazo = pz; est.etapa = 'ag_dia'; diz(msgAgDia(pz)); return; }
+      est.agFeito = true;
+    }
     if (est.locPendente) { const lp = est.locPendente; est.end = { cidade: cidadeLoja(loja) }; return usarLocalizacao(est, lp.lat, lp.lng, diz); }
     const ops = await enderecosSalvos(loja, tel);
     if (ops.length) { est.salvos = ops; est.etapa = 'end_escolha'; diz(msgSalvos(ops)); return; }
@@ -866,7 +944,7 @@ module.exports = function instalarAtendente(ctx) {
     est.resumoTxt = '📝 *Resumo do pedido*\n\n' + linhasCarrinho(est.carrinho) + '\n\n' +
       (est.desconto > 0 ? '🎉 Promoção' + (est.promo ? ' ' + est.promo : '') + ': -' + reais(est.desconto) + '\n' : '') +
       'Produtos: ' + reais(est.produtos) + '\n🛵 Entrega: ' + (est.fechado && est.semValorEntrega ? 'a loja vai te informar' : reais(est.tele)) + (est.pag === 'cartao_credito' || est.pag === 'cartao_debito' ? ' (ida e volta)' : '') + '\n*Total: ' + reais(total) + (est.fechado && est.semValorEntrega ? ' + entrega' : '') + '*\n\n' +
-      '👤 ' + (est.nome || '') + (est.receber && est.receber.tel ? '\n📞 Recebe: ' + est.receber.nome + ' – ' + telTxt(est.receber.tel) : '') + '\n📍 ' + textoEnd(est.end) + (est.end.ref ? '\n   Ref.: ' + est.end.ref : '') + '\n' +
+      (est.agendado_para ? '📅 *Entrega: ' + fmtAg(est.agendado_para) + '*\n' : '') + '👤 ' + (est.nome || '') + (est.receber && est.receber.tel ? '\n📞 Recebe: ' + est.receber.nome + ' – ' + telTxt(est.receber.tel) : '') + '\n📍 ' + textoEnd(est.end) + (est.end.ref ? '\n   Ref.: ' + est.end.ref : '') + '\n' +
       '💰 ' + (est.pag === 'combinar_loja' ? 'Forma de pagamento: combinar com a loja' : NOME_PAG[est.pag]) + (est.pag === 'dinheiro' && est.troco ? ' (troco pra ' + reais(est.troco) + ')' : '') + (AVISO_PAG[est.pag] && !est.fechado ? '\n' + AVISO_PAG[est.pag] : '') + '\n\n' +
       n(1) + 'Confirmar pedido\n' + n(2) + 'Alterar itens\n' + n(3) + 'Cancelar';
     est.etapa = 'resumo'; diz(est.resumoTxt);
@@ -883,6 +961,7 @@ module.exports = function instalarAtendente(ctx) {
       bairro_destino: e.bairro || null, nome_cliente: est.nome || 'Cliente WhatsApp', telefone_cliente: tel, cpf_cliente: null,
       cod_pedido: 'WA-' + Date.now().toString().slice(-6), cobrar_cliente: 'sim', valor_pedido: est.produtos, valor_produtos: est.produtos,
       valor_taxa_entrega: est.tele, desconto_promocao: est.desconto || 0, nome_promocao: est.promo || null, distancia: est.km,
+      agendado_para: est.agendado_para || undefined, produtos_ids: (est.carrinho || []).map((i) => i.id),
       tipo_pagamento: est.fechado ? 'combinar_loja' : est.pag, valor_total: est.tele, valor_motoboy: 0, comissao: 0, obs_coleta: 'Itens: ' + itens + obsPromo,
       obs_entrega_loja: obsEnt, plataforma: 'cardapio', entrega_tipo: 'loja', status: 'pendente', complemento_coleta: null,
       complemento_entrega: compEnt || null, coleta_lat: (est.coordLoja && est.coordLoja.lat) || parseFloat(loja.lat) || null, coleta_lng: (est.coordLoja && est.coordLoja.lng) || parseFloat(loja.lng) || null, entrega_lat: e.lat, entrega_lng: e.lng
@@ -913,7 +992,7 @@ module.exports = function instalarAtendente(ctx) {
       } else diz('💸 A loja vai te passar a chave Pix por aqui.');
     }
     try { await pool.query('UPDATE orders SET cobpix_enviada=true WHERE id=$1', [pedido.id]); } catch (e3) {} // ja confirmado aqui: o Premium de confirmacao nao manda de novo
-    est.etapa = 'fim'; est.carrinho = []; est.ultimoPedido = pedido.id; est.sugFeita = false; est.telConf = false; est.receber = null;
+    est.etapa = 'fim'; est.carrinho = []; est.ultimoPedido = pedido.id; est.sugFeita = false; est.telConf = false; est.receber = null; est.agendado_para = null; est.agFeito = false;
     pausar('pedido_feito'); // depois do pedido (comprovante, duvidas) quem conversa e a loja
   }
 
