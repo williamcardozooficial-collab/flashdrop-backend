@@ -43,6 +43,15 @@ module.exports = function instalarAtendente(ctx) {
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_teste_ate BIGINT',
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_formas VARCHAR(60) DEFAULT 'dinheiro,cartao,pix'",
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS cobpix_teste_ate BIGINT',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_online_desde BIGINT',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_ligado_em BIGINT',
+      // Hora em que a loja ficou online (vale pra qualquer lugar que liga a loja): o robo responde so mensagens dai em diante
+      `CREATE OR REPLACE FUNCTION fd_loja_online_desde() RETURNS trigger AS $$ BEGIN
+         IF NEW.loja_online IS TRUE AND (OLD.loja_online IS DISTINCT FROM TRUE) THEN NEW.loja_online_desde := (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint; END IF;
+         IF NEW.atend_ativo IS TRUE AND (OLD.atend_ativo IS DISTINCT FROM TRUE) THEN NEW.atend_ligado_em := (EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint; END IF;
+         RETURN NEW; END $$ LANGUAGE plpgsql`,
+      'DROP TRIGGER IF EXISTS trg_fd_loja_online_desde ON users',
+      'CREATE TRIGGER trg_fd_loja_online_desde BEFORE UPDATE ON users FOR EACH ROW EXECUTE FUNCTION fd_loja_online_desde()',
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_sug_ativo BOOLEAN DEFAULT false',
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_sug_cat VARCHAR(120)',
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_sug_prods TEXT',
@@ -159,8 +168,10 @@ module.exports = function instalarAtendente(ctx) {
     try {
       if (!segredoOk(req)) return res.status(403).json({ error: 'Unauthorized' });
       await pronto;
-      const r = await pool.query("SELECT username FROM users WHERE role='loja' AND atend_ativo=true AND loja_online=true");
-      res.json({ lojas: r.rows.map((x) => x.username) });
+      const r = await pool.query("SELECT username, loja_online_desde, atend_ligado_em FROM users WHERE role='loja' AND atend_ativo=true AND loja_online=true");
+      const desde = {};
+      r.rows.forEach((x) => { const d = Math.max(parseInt(x.loja_online_desde, 10) || 0, parseInt(x.atend_ligado_em, 10) || 0); if (d) desde[x.username] = d; });
+      res.json({ lojas: r.rows.map((x) => x.username), desde });
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
   // Alguem da loja respondeu pelo celular: o robo para nessa conversa
