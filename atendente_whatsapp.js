@@ -386,12 +386,12 @@ module.exports = function instalarAtendente(ctx) {
   function umNum(texto) { const t = String(texto).trim(); return /^\d{1,2}$/.test(t) ? parseInt(t, 10) : null; }
 
   async function passo(loja, tel, est, msg, saida, pausar) {
-    const diz = (t, qr) => saida.push(qr ? { texto: t, qr } : { texto: t });
+    const diz = (t, qr, loc) => saida.push(loc ? { texto: t, loc } : qr ? { texto: t, qr } : { texto: t });
     const t = msg.tipo === 'chat' ? msg.texto : '';
     const x = umNum(t);
     const naoEntendi = (prompt) => diz('Não entendi 😅 ' + (prompt || 'Responda com o número da opção.'));
     if (msg.tipo !== 'chat' && msg.tipo !== 'location') { diz('Por aqui eu entendo só texto e números 😉'); return reenviar(loja, est, diz); }
-    if (msg.tipo === 'location' && est.etapa !== 'loc') {
+    if (msg.tipo === 'location' && est.etapa !== 'loc' && est.etapa !== 'conf_loc' && est.etapa !== 'conf_loc_env') {
       if (['rua', 'numero', 'bairro', 'ref', 'end_escolha', 'tipo', 'tem_bloco', 'bloco', 'apto'].indexOf(est.etapa) !== -1) { est.end = est.end || { cidade: cidadeLoja(loja) }; est.etapa = 'loc'; }
       else { est.locPendente = { lat: msg.lat, lng: msg.lng }; diz('📍 Guardei sua localização pra entrega 😉'); return reenviar(loja, est, diz); }
     }
@@ -486,7 +486,7 @@ module.exports = function instalarAtendente(ctx) {
           est.end = Object.assign({}, ops[x - 1]);
           if (est.end.lat && est.end.lng) return irPagamento(loja, est, diz);
           const c = await geocodificar([est.end.rua, est.end.numero, est.end.bairro, est.end.cidade].filter(Boolean).join(', '));
-          if (c) { est.end.lat = c.lat; est.end.lng = c.lng; return irPagamento(loja, est, diz); }
+          if (c) { est.end.lat = c.lat; est.end.lng = c.lng; return pedirConfirmacaoPin(est, diz); }
           est.etapa = 'loc'; diz(msgLoc()); return;
         }
         if (x === ops.length + 1) { est.end = { cidade: cidadeLoja(loja) }; est.etapa = 'rua'; diz('📍 Qual o nome da *rua*?'); return; }
@@ -523,7 +523,19 @@ module.exports = function instalarAtendente(ctx) {
         est.end.ref = /^\s*0\s*$/.test(t) ? '' : t.slice(0, 150);
         const c = await geocodificar([est.end.rua, est.end.numero, est.end.bairro, est.end.cidade || cidadeLoja(loja)].filter(Boolean).join(', '));
         if (!c) { est.etapa = 'loc'; diz(msgLoc('Não consegui achar esse endereço no mapa 😕')); return; }
-        est.end.lat = c.lat; est.end.lng = c.lng; return irPagamento(loja, est, diz);
+        est.end.lat = c.lat; est.end.lng = c.lng; return pedirConfirmacaoPin(est, diz);
+      }
+      case 'conf_loc': {
+        // Cliente confere o pin do endereco digitado
+        if (msg.tipo === 'location' && isFinite(msg.lat) && isFinite(msg.lng) && msg.lat && msg.lng) { est.end.lat = msg.lat; est.end.lng = msg.lng; est.end.porLocalizacao = true; diz('📍 Localização recebida, obrigado!'); return irPagamento(loja, est, diz); }
+        if (x === 1) return irPagamento(loja, est, diz);
+        if (x === 2) { est.etapa = 'conf_loc_env'; diz('Sem problema! 😉 Pode me enviar sua *localização*? Toque no 📎 *clipe* > *Localização* > *Localização atual*.\n\nSe não conseguir, responda *9* que eu chamo a loja.'); return; }
+        naoEntendi(); diz('Esse ponto no mapa está certo?\n' + n(1) + 'Sim, está certo\n' + n(2) + 'Não, vou mandar minha localização'); return;
+      }
+      case 'conf_loc_env': {
+        if (msg.tipo === 'location' && isFinite(msg.lat) && isFinite(msg.lng) && msg.lat && msg.lng) { est.end.lat = msg.lat; est.end.lng = msg.lng; est.end.porLocalizacao = true; diz('📍 Localização recebida, obrigado!'); return irPagamento(loja, est, diz); }
+        if (x === 9) { diz('👍 Já chamei um atendente da loja pra te ajudar com o endereço. Aguarde um pouquinho!'); pausar('atendente'); est.etapa = 'fim'; return; }
+        diz('📍 Me envia sua *localização*: toque no 📎 *clipe* > *Localização* > *Localização atual*.\nOu responda *9* que eu chamo a loja.'); return;
       }
       case 'loc': {
         const lat = msg.tipo === 'location' ? msg.lat : (est.locPendente && est.locPendente.lat);
@@ -558,6 +570,11 @@ module.exports = function instalarAtendente(ctx) {
       default:
         est.etapa = 'menu'; diz(msgMenu(loja));
     }
+  }
+  // Endereco digitado: manda o pin no mapa pro cliente conferir antes de calcular a tele
+  function pedirConfirmacaoPin(est, diz) {
+    est.etapa = 'conf_loc';
+    diz('📍 Seu endereço deu *neste ponto do mapa* 👇\n' + textoEnd(est.end) + '\n\nEstá certo?\n' + n(1) + 'Sim, está certo\n' + n(2) + 'Não, vou mandar minha localização', null, { lat: est.end.lat, lng: est.end.lng, nome: textoEnd(est.end).slice(0, 80) });
   }
   async function usarLocalizacao(est, lat, lng, diz) {
     est.locPendente = null;
