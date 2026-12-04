@@ -3,13 +3,13 @@
 // Tipos: "ausente" (cliente que ja pediu e esta ha X dias sem pedir), "nunca" (cadastrado ha X dias e nunca pediu)
 // e "promo" (a loja escreve e manda/agenda para os clientes marcados - por padrao todos).
 // Texto do sistema ou da loja, com {nome} {dias} {loja} {cardapio}. Sempre termina com "Responda SAIR...".
-// Envio pelo robo do WhatsApp da loja, devagar (1 a cada 30s por loja) e com limite por dia, so a partir do horario
+// Envio pelo robo do WhatsApp da loja, uma por vez com intervalo aleatorio de 1 a 30s (sem padrao), sem limite por dia, so a partir do horario
 // escolhido e so com a loja online (senao a mensagem espera, sem cobrar). Cada envio: R$ 0,20 do saldo -> lucro no caixa.
 // Mensagem que nao sai em 48h expira sem cobrar. Cliente que responde SAIR nao recebe mais (aviso vem do robo da loja).
 const PRECO_MSG = 0.20;
 const TIPO_EVENTO = 'premium_mensagem_cliente';
-const INTERVALO_MS = 30 * 1000;
-const LIMITE_DIA = 150;
+const INTERVALO_MIN_MS = 1000, INTERVALO_MAX_MS = 30 * 1000;
+const intervaloAleatorio = () => INTERVALO_MIN_MS + Math.floor(Math.random() * (INTERVALO_MAX_MS - INTERVALO_MIN_MS + 1));
 const EXPIRA_MS = 48 * 3600 * 1000;
 const RODAPE = '\n\n_Responda SAIR para não receber mais mensagens._';
 const LINK_CARDAPIO = 'https://flashdrop-frontend-six.vercel.app/cardapio/';
@@ -83,7 +83,7 @@ module.exports = function instalarMensagensClientes(ctx) {
   app.get('/msg-clientes/config', async (req, res) => {
     try {
       await pronto; const u = await lojaDe(req, res); if (!u) return;
-      res.json(Object.assign({ preco: PRECO_MSG, limite_dia: LIMITE_DIA, textos_sistema: TEXTO_SISTEMA, config: config(u) }, await resumo(u.id)));
+      res.json(Object.assign({ preco: PRECO_MSG, textos_sistema: TEXTO_SISTEMA, config: config(u) }, await resumo(u.id)));
     } catch (e) { res.status(500).json({ error: e.message }); }
   });
 
@@ -187,8 +187,8 @@ module.exports = function instalarMensagensClientes(ctx) {
     } catch (e) { console.error('[MSG CLIENTES] gerar:', e.message); }
   }
 
-  // ---------- envia: 1 por loja a cada 30s, so no horario, com a loja online e com saldo ----------
-  const ultimoEnvio = {};
+  // ---------- envia: 1 por loja com intervalo aleatorio (1 a 30s), so no horario, com a loja online e com saldo ----------
+  const ultimoEnvio = {}; // loja_id -> quando pode mandar a proxima (ms)
   let rodando = false;
   async function enviarFila() {
     if (rodando) return; rodando = true;
@@ -198,19 +198,18 @@ module.exports = function instalarMensagensClientes(ctx) {
       const lr = await pool.query("SELECT DISTINCT f.loja_id FROM msgcli_fila f WHERE f.status='pendente' AND f.agendado_para <= $1", [Date.now()]);
       const sp = agoraSP();
       for (const { loja_id } of lr.rows) {
-        if (ultimoEnvio[loja_id] && Date.now() - ultimoEnvio[loja_id] < INTERVALO_MS) continue;
+        if (ultimoEnvio[loja_id] && Date.now() < ultimoEnvio[loja_id]) continue;
         const ur = await pool.query("SELECT id, username, name, credit, loja_online, msgcli_config FROM users WHERE id=$1 AND role='loja'", [loja_id]);
         const loja = ur.rows[0]; if (!loja || !loja.loja_online) continue; // loja fechada: espera
         const cfg = config(loja);
         const fr = await pool.query("SELECT * FROM msgcli_fila WHERE loja_id=$1 AND status='pendente' AND agendado_para <= $2 ORDER BY agendado_para, id LIMIT 1", [loja_id, Date.now()]);
         const m = fr.rows[0]; if (!m) continue;
         if (m.tipo !== 'promo' && sp.min < (horaMin(cfg.horario) || 0)) continue; // automaticas so a partir do horario
-        const hoje = await resumo(loja_id); if (hoje.enviadas_hoje >= LIMITE_DIA) continue;
         const bloq = await Promise.resolve(saldoBloqueadoLoja(loja.username)).then((v) => parseFloat(v) || 0).catch(() => 0);
         if ((parseFloat(loja.credit) || 0) - bloq < PRECO_MSG) continue; // sem saldo: espera
         const trava = await pool.query("UPDATE msgcli_fila SET status='enviando', tentativas=tentativas+1 WHERE id=$1 AND status='pendente' RETURNING id", [m.id]);
         if (!trava.rows.length) continue;
-        ultimoEnvio[loja_id] = Date.now();
+        ultimoEnvio[loja_id] = Date.now() + intervaloAleatorio();
         try {
           await axios.post(lojaBotUrl + '/api/send-message', { lojaId: String(loja.username), phone: m.celular, message: m.texto }, { headers: { 'x-bot-secret': lojaBotSecret }, timeout: 90000 });
         } catch (eEnv) {
@@ -233,7 +232,7 @@ module.exports = function instalarMensagensClientes(ctx) {
   }
   if (!ctx.semTimers) {
     setTimeout(gerarAutomaticas, 2 * 60 * 1000); setInterval(gerarAutomaticas, 15 * 60 * 1000);
-    setInterval(enviarFila, 15 * 1000);
+    setInterval(enviarFila, 1000);
   }
   return { gerarAutomaticas, enviarFila, montar, PRECO_MSG, _ultimoEnvio: ultimoEnvio };
 };
