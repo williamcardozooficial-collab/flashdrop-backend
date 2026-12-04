@@ -58,9 +58,11 @@ module.exports = function instalarMensagensClientes(ctx) {
     return { horario: horaMin(c.horario) !== null ? c.horario : PADRAO.horario, ausente: tipo('ausente'), nunca: tipo('nunca') };
   }
   function montar(texto, cli, loja, dias) {
-    const primeiro = String(cli.nome || '').trim().split(/\s+/)[0] || '';
+    // Primeiro nome de verdade (com letra); cadastro com numero/codigo no lugar do nome ("097") fica sem nome: "Oi! 😊"
+    const primeiro = (String(cli.nome || '').trim().split(/\s+/).find((w) => /[a-zà-ú]{2,}/i.test(w)) || '').replace(/[^a-zà-úA-ZÀ-Ú'-]/g, '');
+    const nomeFmt = primeiro ? primeiro.charAt(0).toUpperCase() + primeiro.slice(1).toLowerCase() : '';
     const link = LINK_CARDAPIO + encodeURIComponent(loja.slug || loja.custom_id || 'cardapio');
-    return String(texto || '').replace(/\{nome\}/gi, primeiro).replace(/\{dias\}/gi, dias === null || dias === undefined ? '' : String(dias))
+    return String(texto || '').replace(/\s*\{nome\}/gi, nomeFmt ? ' ' + nomeFmt : '').replace(/\{dias\}/gi, dias === null || dias === undefined ? '' : String(dias))
       .replace(/\{loja\}/gi, loja.name || '').replace(/\{cardapio\}/gi, link).trim() + RODAPE;
   }
   // Hora agendada de hoje (no horario da loja) em ms; se ja passou, agora

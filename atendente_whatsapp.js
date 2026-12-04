@@ -212,7 +212,7 @@ module.exports = function instalarAtendente(ctx) {
 
   // ---------- dados ----------
   async function dadosLoja(lojaRef) {
-    const r = await pool.query("SELECT id, username, name, slug, custom_id, address, lat, lng, credit, loja_online, loja_formas_pagamento, pix_key, pix_nome, cobpix_nome, cobpix_tipo, cobpix_chave, cobpix_teste_ate, atend_ativo, atend_teste_ate, atend_formas, atend_sug_ativo, atend_sug_cat, atend_sug_prods, atend_sug_texto, loja_entrega_modo FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
+    const r = await pool.query("SELECT id, username, name, slug, custom_id, address, lat, lng, credit, loja_online, loja_formas_pagamento, pix_key, pix_nome, cobpix_nome, cobpix_tipo, cobpix_chave, cobpix_teste_ate, atend_ativo, atend_teste_ate, atend_formas, atend_sug_ativo, atend_sug_cat, atend_sug_prods, atend_sug_texto, loja_entrega_modo, loja_entrega_valor, loja_cardapio_entrega FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
     return r.rows[0] || null;
   }
   async function cardapio(loja) {
@@ -327,9 +327,10 @@ module.exports = function instalarAtendente(ctx) {
   async function nomeConhecido(loja, tel) {
     try {
       const c = (await pool.query("SELECT nome FROM clientes_loja WHERE loja_id=$1 AND right(regexp_replace(celular,'\\D','','g'),10)=$2 LIMIT 1", [loja.id, fim10(tel)])).rows[0];
-      if (c && c.nome) return c.nome;
+      const temLetra = (x) => /[a-zà-ú]{2,}/i.test(String(x || '')); // "097" (codigo no lugar do nome) nao vale: pergunta o nome
+      if (c && temLetra(c.nome)) return c.nome;
       const o = (await pool.query("SELECT nome_cliente FROM orders WHERE loja_user=$1 AND right(regexp_replace(telefone_cliente,'\\D','','g'),10)=$2 AND nome_cliente IS NOT NULL ORDER BY id DESC LIMIT 1", [loja.username, fim10(tel)])).rows[0];
-      return o ? o.nome_cliente : null;
+      return o && temLetra(o.nome_cliente) ? o.nome_cliente : null;
     } catch (e) { return null; }
   }
   const textoEnd = (e) => [e.rua && (e.rua + (e.numero ? ', ' + e.numero : '')), e.complemento, e.bairro].filter(Boolean).join(' - ');
@@ -544,12 +545,12 @@ module.exports = function instalarAtendente(ctx) {
         if (x === 2) {
           // Flash Drop fechada: com o "cardapio fora do horario" ligado, o pedido vai como pedido do cardapio fechado
           // (loja aceita e paga a taxa, entrega da loja, pagamento combinado com a loja). Sem ele, so o link.
+          // Loja escolheu "entrega propria" (mesmo com o Flash Drop aberto): funciona igual ao fora do horario
           const f = estadoFuncionamento(await configFuncionamento(), Date.now());
-          est.fechado = !!(f && f.aberto_agora === false);
-          if (est.fechado) {
-            let cfAtivo = false; try { cfAtivo = !!((await pool.query('SELECT cardapio_fechado_ativo FROM settings WHERE id=1')).rows[0] || {}).cardapio_fechado_ativo; } catch (e) {}
-            if (!cfAtivo) { diz('No momento os pedidos estão só pelo cardápio virtual 😉\n' + linkDe(loja)); return; }
-          }
+          let cfAtivo = false; try { cfAtivo = !!((await pool.query('SELECT cardapio_fechado_ativo FROM settings WHERE id=1')).rows[0] || {}).cardapio_fechado_ativo; } catch (e) {}
+          const fdFechado = !!(f && f.aberto_agora === false);
+          est.fechado = fdFechado || (cfAtivo && loja.loja_cardapio_entrega === 'propria');
+          if (fdFechado && !cfAtivo) { diz('No momento os pedidos estão só pelo cardápio virtual 😉\n' + linkDe(loja)); return; }
           return irCats(loja, est, diz);
         }
         if (x === 3) { diz('👍 Já chamei um atendente da loja. Aguarde um pouquinho que já vamos te responder!'); pausar('atendente'); est.etapa = 'fim'; return; }
@@ -844,8 +845,9 @@ module.exports = function instalarAtendente(ctx) {
       est.pag = null;
       const kmF = (await kmEntrega(loja, est)).km;
       est.km = kmF || 0;
-      est.semValorEntrega = loja.loja_entrega_modo === 'sem_valor' || kmF === null; // sem rota: a loja informa a entrega
-      est.teleBase = est.semValorEntrega ? 0 : await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: 'dinheiro' });
+      const fixo = loja.loja_entrega_modo === 'fixo' && parseFloat(loja.loja_entrega_valor) > 0;
+      est.semValorEntrega = !fixo && (loja.loja_entrega_modo === 'sem_valor' || kmF === null); // sem rota: a loja informa a entrega
+      est.teleBase = est.semValorEntrega ? 0 : fixo ? r2(loja.loja_entrega_valor) : await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: 'dinheiro' });
       est.etapa = 'pag'; diz(await msgPag(loja, est)); return;
     }
     const kmA = (await kmEntrega(loja, est)).km;
