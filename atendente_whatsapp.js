@@ -85,12 +85,14 @@ module.exports = function instalarAtendente(ctx) {
   const TEXTO_SUG = '🥤 Que tal uma bebida pra acompanhar?';
   function idsSug(u) { return String(u.atend_sug_prods || '').split(',').map((x) => parseInt(x, 10)).filter((x) => x > 0); }
   // Formas que a loja marcou pro robo oferecer: dinheiro, cartao, pix
-  const FORMAS_ATEND = ['dinheiro', 'aprox', 'maquina', 'pix'];
+  // maquina_loja = maquina de cartao com entregador da loja (sem ida e volta); maquina_fd = com entregador Flash Drop (ida e volta)
+  const FORMAS_ATEND = ['dinheiro', 'aprox', 'maquina_loja', 'maquina_fd', 'pix'];
+  const FORMAS_VELHAS = { cartao: ['aprox', 'maquina_loja', 'maquina_fd'], maquina: ['maquina_loja', 'maquina_fd'] };
   function formasAtend(u) {
     // aprox = cartao por aproximacao (so com entrega do Flash Drop); maquina = maquina de cartao. 'cartao' antigo = as duas.
-    const v = u.atend_formas === null || u.atend_formas === undefined ? 'dinheiro,aprox,maquina,pix' : String(u.atend_formas);
+    const v = u.atend_formas === null || u.atend_formas === undefined ? 'dinheiro,aprox,maquina_loja,maquina_fd,pix' : String(u.atend_formas);
     const out = [];
-    v.split(',').map((x) => x.trim()).forEach((x) => { (x === 'cartao' ? ['aprox', 'maquina'] : [x]).forEach((y) => { if (FORMAS_ATEND.indexOf(y) !== -1 && out.indexOf(y) === -1) out.push(y); }); });
+    v.split(',').map((x) => x.trim()).forEach((x) => { (FORMAS_VELHAS[x] || [x]).forEach((y) => { if (FORMAS_ATEND.indexOf(y) !== -1 && out.indexOf(y) === -1) out.push(y); }); });
     return out;
   }
   async function lojaDoToken(req, res) {
@@ -421,7 +423,7 @@ module.exports = function instalarAtendente(ctx) {
   const totalItens = (car) => car.reduce((s, i) => s + (parseFloat(i.preco) || 0), 0);
   function linhasCarrinho(car) { return car.map((i, k) => '• ' + i.nome + (i.adicionais && i.adicionais.length ? ' (' + i.adicionais.map((a) => a.replace(/^[^:]+:\s*/, '').replace(/\s*\(\+R\$[\d.]+\)/, '')).join(', ') + ')' : '') + ' – ' + reais(i.preco) + (i.obs ? '\n   📝 ' + i.obs : '')).join('\n'); }
   const msgCarrinho = (car) => '🛒 *Seu pedido até agora:*\n' + linhasCarrinho(car) + '\n\nTotal dos produtos: *' + reais(totalItens(car)) + '*\n\nO que deseja fazer?\n' + n(1) + 'Adicionar mais produtos\n' + n(2) + 'Finalizar pedido\n' + n(3) + 'Remover um item';
-  const NOME_PAG = { pix_direto: '💸 PIX', dinheiro: '💵 Dinheiro', cartao_credito: '💳 Máquina de cartão', cartao_debito: '💳 Máquina de cartão', cartao_aproximacao: '💳 Cartão por aproximação', cartao: '💳 Máquina de cartão (da loja)' };
+  const NOME_PAG = { pix_direto: '💸 PIX', dinheiro: '💵 Dinheiro', cartao_credito: '💳 Máquina de cartão (entregador Flash Drop)', cartao_debito: '💳 Máquina de cartão (entregador Flash Drop)', cartao_aproximacao: '💳 Cartão por aproximação', cartao: '💳 Máquina de cartão (entregador da loja)' };
   function formasDe(loja) {
     let f = String(loja.loja_formas_pagamento || '').split(',').map((x) => x.trim()).filter(Boolean);
     if (!f.length) f = ['pix', 'dinheiro', 'cartao_credito'];
@@ -916,11 +918,11 @@ module.exports = function instalarAtendente(ctx) {
     let ids;
     if (est.fechado) {
       // Cardapio fechado: entrega da loja, entao vale o que a loja marcou (dinheiro / cartao na maquininha da loja / pix)
-      ids = marc.filter((x) => x === 'dinheiro' || x === 'maquina').map((x) => x === 'maquina' ? 'cartao' : x);
+      ids = marc.filter((x) => x === 'dinheiro' || x === 'maquina_loja').map((x) => x === 'maquina_loja' ? 'cartao' : x);
       if (pixOk) ids.push('pix_direto');
       est.formas = ids.map((id) => ({ id }));
     } else {
-      const marcaDe = (id) => id === 'cartao_aproximacao' ? 'aprox' : (id === 'cartao_credito' || id === 'cartao_debito') ? 'maquina' : id;
+      const marcaDe = (id) => id === 'cartao_aproximacao' ? 'aprox' : (id === 'cartao_credito' || id === 'cartao_debito') ? 'maquina_fd' : id;
       ids = formasDe(loja).filter((id) => id !== 'pix_direto' && marc.indexOf(marcaDe(id)) !== -1);
       if (ids.indexOf('cartao_credito') !== -1) ids = ids.filter((id) => id !== 'cartao_debito'); // uma linha so pra maquina
       if (pixOk) ids.push('pix_direto');

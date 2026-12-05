@@ -317,6 +317,19 @@ module.exports = function instalarCardapioFechado(ctx) {
     res.json({ ok: true });
   }));
 
+  // Antes de mandar pro Flash Drop: quanto fica a tele pela tabela (maquina de cartao = ida e volta)
+  app.get('/cardapio-fechado/:id/simular-fd', h(async (req, res) => {
+    const lj = lojaDoToken(req); const id = parseInt(req.params.id) || 0;
+    const r = await pool.query('SELECT * FROM orders WHERE id=$1', [id]); const o = r.rows[0];
+    if (!o || !o.so_cardapio) throw erro('Pedido não encontrado.', 404);
+    if (o.loja_user !== lj.username) throw erro('Este pedido não é da sua loja.', 403);
+    if (!ctx.calcTele) throw erro('Cálculo indisponível.', 503);
+    const maquina = /Cliente vai pagar: (M[aá]quina|Cart[aã]o \(maquininha)/i.test(String(o.obs_entrega_loja || ''));
+    const base = { loja_user: o.loja_user, distancia: o.distancia, entrega_lat: o.entrega_lat, entrega_lng: o.entrega_lng };
+    const simples = await ctx.calcTele(Object.assign({}, base, { tipo_pagamento: 'dinheiro' }));
+    const comMaquina = await ctx.calcTele(Object.assign({}, base, { tipo_pagamento: 'cartao_credito' }));
+    res.json({ maquina, km: r2(o.distancia), tele: maquina ? comMaquina : simples, tele_simples: simples });
+  }));
   // Pedido de entrega propria que a loja passou pro Flash Drop: o Novo pedido (normal, tabela do Flash Drop) ja foi criado;
   // aqui so fecha o pedido antigo, ligado ao novo. A taxa ja cobrada fica (regra do dono).
   app.post('/cardapio-fechado/:id/transferido', h(async (req, res) => {
