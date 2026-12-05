@@ -822,10 +822,8 @@ function _msgDisponivelSecundario(o, lojaNome, opts) {
     '\uD83D\uDCE6 Pedido #' + o.id + ' \u2014 ' + lojaNome + '\n' +
     '\uD83D\uDCCD Coleta: ' + _bairroColeta(o) + '\n' +
     '\uD83C\uDFE0 Entrega: ' + (o.bairro_destino || '') + _linhaRetornoWpp(o) +
-    _linhasKmGanho(opts.km != null ? opts.km : o.distancia, opts.ganho != null ? opts.ganho : o.valor_motoboy, opts.semGanho) + '\n' +
-    '\n' +
-    'Acesse:\n' +
-    LINK_APP_MOTOBOY;
+    _linhasKmGanho(opts.km != null ? opts.km : o.distancia, opts.ganho != null ? opts.ganho : o.valor_motoboy, opts.semGanho);
+  // (sem o "Acesse:" + link: quem se interessar chama no privado e o robo do admin explica o cadastro)
 }
 // Mensagem "Pedido em Preparo" do grupo SECUNDARIO (hora = lancamento previsto, Brasilia). linhasEntrega: rota iFood (bairros 1a/2a...)
 function _msgPreparoSecundario(o, lojaNome, hora, linhasEntrega) {
