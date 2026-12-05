@@ -24,6 +24,7 @@ module.exports = function instalarRoboEntrega(ctx) {
       await pool.query(`CREATE TABLE IF NOT EXISTS robo_admin_entregas (id SERIAL PRIMARY KEY, telefone VARCHAR(20), dados JSONB,
         valor NUMERIC(10,2), payment_id VARCHAR(40), status VARCHAR(20) DEFAULT 'aguardando_pix', pedido_id INTEGER,
         ultimo_status VARCHAR(30), criado_em TIMESTAMP DEFAULT NOW(), atualizado_em TIMESTAMP DEFAULT NOW())`);
+      await pool.query('ALTER TABLE robo_admin_entregas ADD COLUMN IF NOT EXISTS lancar BIGINT');
       await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS deslocamento_km NUMERIC(10,1)');
       await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS pedagio NUMERIC(10,2)');
     } catch (e) { console.error('[ROBO_ENTREGA] tabela:', e.message); }
@@ -346,7 +347,7 @@ module.exports = function instalarRoboEntrega(ctx) {
           if (!tr.rows.length) continue;
           try {
             const p = await criarPedido(tr.rows[0]);
-            await pool.query("UPDATE robo_admin_entregas SET status='criado', pedido_id=$2, atualizado_em=NOW() WHERE id=$1", [row.id, p.id]);
+            await pool.query("UPDATE robo_admin_entregas SET status='criado', pedido_id=$2, lancar=$3, atualizado_em=NOW() WHERE id=$1", [row.id, p.id, p.lancar]);
             await pool.query("UPDATE robo_admin_sessao SET estado='{\"etapa\":\"fim\"}'::jsonb, atualizado_em=$2 WHERE telefone=$1", [row.telefone, Date.now()]).catch(() => {});
             const ag = p.lancar > Date.now() + 60000;
             await avisar(row.telefone, '✅ *Pagamento recebido!*\n📦 Sua entrega *#' + p.id + '* ' + (ag ? 'está agendada: vai pro sistema ' + fmtDia(p.lancar) + ' às ' + fmtHora(p.lancar) + '.' : 'já foi pros motoboys! 🛵') + '\n\nVou te avisando por aqui quando for coletada e entregue.');
@@ -367,6 +368,19 @@ module.exports = function instalarRoboEntrega(ctx) {
           }
         }
       }
+      // Conferência (primeiros 5 min depois de criado): não pode ficar travado no "Novo pedido" (esperando a loja aceitar)
+      // e o horário de chamar o motoboy tem que ser o que o cliente escolheu. Se estiver errado, o robô arruma.
+      try {
+      const cf = (await pool.query("SELECT e.id, e.pedido_id, e.lancar, o.status, o.launch_at FROM robo_admin_entregas e JOIN orders o ON o.id=e.pedido_id WHERE e.status='criado' AND e.lancar IS NOT NULL AND e.atualizado_em > NOW() - INTERVAL '5 minutes'")).rows;
+      for (const c of cf) {
+        const quer = Math.max(Date.now(), parseInt(c.lancar, 10) || 0), tem = parseInt(c.launch_at, 10) || 0;
+        const travado = c.status === 'novo';
+        const horaErrada = c.status === 'em_preparo' && Math.abs(tem - (parseInt(c.lancar, 10) || 0)) > 90000 && (parseInt(c.lancar, 10) || 0) > Date.now();
+        if (!travado && !horaErrada) continue;
+        console.log('[ROBO_ENTREGA] conferência pedido #' + c.pedido_id + ': ' + (travado ? 'travado no Novo pedido' : 'horário errado') + ' -> arrumando');
+        await axios.put(urlInterna + '/orders/' + c.pedido_id, travado ? { status: 'em_preparo', launch_at: quer } : { launch_at: quer }, { timeout: 30000, validateStatus: () => true }).catch((e) => console.error('[ROBO_ENTREGA] conferência:', e.message));
+      }
+      } catch (e) { console.error('[ROBO_ENTREGA] conferência:', e.message); }
       // Avisos pra quem pediu: coletado e entregue
       const ps = (await pool.query("SELECT e.id, e.telefone, e.ultimo_status, o.id AS pedido, o.status FROM robo_admin_entregas e JOIN orders o ON o.id=e.pedido_id WHERE e.status='criado' AND e.criado_em > NOW() - INTERVAL '2 days'")).rows;
       for (const p of ps) {
