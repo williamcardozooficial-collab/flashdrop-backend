@@ -325,7 +325,7 @@ module.exports = function instalarRoboEntrega(ctx) {
     if (r.status >= 300 || !r.data || !r.data.id) throw new Error('POST /orders: ' + ((r.data && r.data.error) || r.status));
     // Igual ao "Novo pedido" da loja: sai do 'novo' (que espera a loja aceitar e cancela sozinho) direto pro preparo,
     // lançando agora ou no horário marcado
-    const pr = await axios.put(urlInterna + '/orders/' + r.data.id, { status: 'em_preparo', launch_at: lancar }, { timeout: 30000, validateStatus: () => true });
+    const pr = await axios.put(urlInterna + '/orders/' + r.data.id, { status: 'em_preparo', launch_at: lancar }, { headers: { 'x-robo-admin': '1' }, timeout: 30000, validateStatus: () => true });
     if (pr.status >= 300) console.error('[ROBO_ENTREGA] em_preparo #' + r.data.id + ':', pr.status, pr.data && pr.data.error);
     if (d.desloc || ped) await pool.query('UPDATE orders SET deslocamento_km=$2, pedagio=$3 WHERE id=$1', [r.data.id, d.desloc || null, ped || null]).catch(() => {});
     // Igual ao "Novo pedido" da loja: a tele sai do saldo da loja 001 (que acabou de receber o Pix)
@@ -371,14 +371,14 @@ module.exports = function instalarRoboEntrega(ctx) {
       // Conferência (primeiros 5 min depois de criado): não pode ficar travado no "Novo pedido" (esperando a loja aceitar)
       // e o horário de chamar o motoboy tem que ser o que o cliente escolheu. Se estiver errado, o robô arruma.
       try {
-      const cf = (await pool.query("SELECT e.id, e.pedido_id, e.lancar, o.status, o.launch_at FROM robo_admin_entregas e JOIN orders o ON o.id=e.pedido_id WHERE e.status='criado' AND e.lancar IS NOT NULL AND e.atualizado_em > NOW() - INTERVAL '5 minutes'")).rows;
+      const cf = (await pool.query("SELECT e.id, e.pedido_id, e.lancar, o.status, o.launch_at FROM robo_admin_entregas e JOIN orders o ON o.id=e.pedido_id WHERE e.status='criado' AND e.lancar IS NOT NULL AND NOT COALESCE(o.robo_manual,false) AND e.atualizado_em > NOW() - INTERVAL '5 minutes'")).rows;
       for (const c of cf) {
         const quer = Math.max(Date.now(), parseInt(c.lancar, 10) || 0), tem = parseInt(c.launch_at, 10) || 0;
         const travado = c.status === 'novo';
         const horaErrada = c.status === 'em_preparo' && Math.abs(tem - (parseInt(c.lancar, 10) || 0)) > 90000 && (parseInt(c.lancar, 10) || 0) > Date.now();
         if (!travado && !horaErrada) continue;
         console.log('[ROBO_ENTREGA] conferência pedido #' + c.pedido_id + ': ' + (travado ? 'travado no Novo pedido' : 'horário errado') + ' -> arrumando');
-        await axios.put(urlInterna + '/orders/' + c.pedido_id, travado ? { status: 'em_preparo', launch_at: quer } : { launch_at: quer }, { timeout: 30000, validateStatus: () => true }).catch((e) => console.error('[ROBO_ENTREGA] conferência:', e.message));
+        await axios.put(urlInterna + '/orders/' + c.pedido_id, travado ? { status: 'em_preparo', launch_at: quer } : { launch_at: quer }, { headers: { 'x-robo-admin': '1' }, timeout: 30000, validateStatus: () => true }).catch((e) => console.error('[ROBO_ENTREGA] conferência:', e.message));
       }
       } catch (e) { console.error('[ROBO_ENTREGA] conferência:', e.message); }
       // Avisos pra quem pediu: coletado e entregue
@@ -388,7 +388,13 @@ module.exports = function instalarRoboEntrega(ctx) {
         await pool.query('UPDATE robo_admin_entregas SET ultimo_status=$2 WHERE id=$1', [p.id, p.status]);
         if (p.status === 'coletado' || p.status === 'em_rota') await avisar(p.telefone, '📦 Sua entrega *#' + p.pedido + '* foi *coletada* e está a caminho! 🛵');
         else if (p.status === 'entregue') { await avisar(p.telefone, '🎉 Sua entrega *#' + p.pedido + '* foi *entregue*! Obrigado por usar o Flash Drop ⚡'); await pool.query("UPDATE robo_admin_entregas SET status='concluido' WHERE id=$1", [p.id]); }
-        else if (p.status === 'cancelado') { await avisar(p.telefone, '❌ A entrega *#' + p.pedido + '* foi cancelada. O atendente vai falar com você.'); await pool.query("UPDATE robo_admin_entregas SET status='concluido' WHERE id=$1", [p.id]); }
+        else if (p.status === 'cancelado') {
+          // Cancelado na mão (admin/loja): alguma coisa aconteceu -> avisa o cliente e deixa o caso pro atendente (Pix pago)
+          console.log('[ROBO_ENTREGA] pedido #' + p.pedido + ' CANCELADO manualmente — cliente pagou Pix, resolver com ele');
+          await avisar(p.telefone, '❌ A entrega *#' + p.pedido + '* foi cancelada. O atendente vai falar com você.');
+          await pool.query("UPDATE robo_admin_entregas SET status='cancelado_manual' WHERE id=$1", [p.id]);
+          await pool.query('UPDATE robo_admin_sessao SET pausado_ate=$2 WHERE telefone=$1', [p.telefone, Date.now() + 2 * 3600000]).catch(() => {});
+        }
       }
     } catch (e) { console.error('[ROBO_ENTREGA] verificar:', e.message); }
     finally { rodando = false; }

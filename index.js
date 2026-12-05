@@ -23,6 +23,7 @@ let _atend = null; // Premium atendente do cardapio no WhatsApp (atendente_whats
 // Grupo dos motoboys: anota em cada pedido se ele ja foi avisado no grupo principal/secundario
 // (disponivel, em preparo, repost...). O "Pedido Cancelado" so vai pro grupo que ja tinha recebido o pedido.
 pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS grupo1_avisado BOOLEAN DEFAULT false').catch(() => {});
+pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS robo_manual BOOLEAN DEFAULT false').catch(() => {});
 pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS grupo2_avisado BOOLEAN DEFAULT false')
   // Pedidos que ja estavam rodando antes desta mudanca: considera avisados (pra nao perder o "cancelado" deles)
   .then(() => pool.query("UPDATE orders SET grupo1_avisado=true, grupo2_avisado=true WHERE status IN ('em_preparo','pendente','aceito','na_loja','coletado','no_cliente') AND created_at < NOW() AND NOT grupo1_avisado AND created_at > NOW() - INTERVAL '2 days' AND id NOT IN (SELECT id FROM orders WHERE created_at > NOW() - INTERVAL '1 minute')"))
@@ -1568,6 +1569,10 @@ function _motoboyDaRequisicao(req) {
 app.put('/orders/:id', async (req, res) => {
   try {
     const fields = req.body;
+    // Pedido do robo do WhatsApp (WA-...) mexido na mao (horario/status pelo painel): anota pro robo nao desfazer
+    if (!req.headers['x-robo-admin'] && (fields.launch_at !== undefined || fields.status !== undefined)) {
+      pool.query("UPDATE orders SET robo_manual=true WHERE id=$1 AND cod_pedido LIKE 'WA-%'", [req.params.id]).catch(() => {});
+    }
     if (_cf && await _cf.recusarSeSoCardapio(req.params.id, res)) return;
     // Pedido do cardapio ainda nao aceito: a tele nunca fica abaixo da gravada (frete cheio); comissao e motoboy saem dela, pelo servidor
     try { await _aceiteCardapioFreteCheio(req.params.id, fields); } catch (eAcFrete) { console.error('[FRETE_CARDAPIO] aceite:', eAcFrete.message); }
