@@ -5306,7 +5306,8 @@ _cobpix = require('./cobranca_pix')({ app, pool, axios, tokenDe: _tokenDe, saldo
 _msgcli = require('./mensagens_clientes')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _agend = require('./agendamento')({ app, pool, tokenDe: _tokenDe });
 require('./wpp_sistema')({ app, axios, adminDe: _adminDe });
-require('./robo_admin')({ app, pool, adminDe: _adminDe, estadoFuncionamento, configFuncionamento: _configFuncionamento });
+require('./robo_admin')({ app, pool, adminDe: _adminDe, estadoFuncionamento, configFuncionamento: _configFuncionamento,
+  entrega: require('./robo_entrega')({ pool, axios, geo: () => _atend && _atend.geo, calcTele: (d) => _freteCheioCalculado(d), estadoFuncionamento, configFuncionamento: _configFuncionamento, porta: PORT }) });
 _avisoLoja = require('./avisos_loja')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _atend = require('./atendente_whatsapp')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotSecret: _LOJA_BOT_SECRET_ROTA, calcTele: (d) => _freteCheioCalculado(d), disponibilidadePagamento, estadoFuncionamento, configFuncionamento: _configFuncionamento, gerarPix: require('./cobranca_pix').gerarPixCopiaCola, porta: PORT });
 // Testes automatizados (so com FD_TEST=1): acesso aos jobs para simular o tempo

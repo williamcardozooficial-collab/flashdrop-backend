@@ -7,6 +7,7 @@
 // CANCELAR / SAIR só encerra a conversa de agora (nada fica gravado).
 module.exports = function instalarRoboAdmin(ctx) {
   const { app, pool, adminDe, estadoFuncionamento, configFuncionamento } = ctx;
+  const entrega = ctx.entrega || null; // robo_entrega.js (opção 1)
   const BOT_SECRET = () => process.env.BOT_SECRET || '';
   const PAUSA_ATENDENTE_MS = 2 * 3600000;     // chamou atendente: robo fica quieto por 2h (o William assume)
   const PAUSA_RESPOSTA_MS = 30 * 60000;       // William respondeu pelo celular: 30 min
@@ -62,13 +63,21 @@ module.exports = function instalarRoboAdmin(ctx) {
   const ATENDENTE = '🙋 Pronto! Já chamei um atendente pra falar com você. Aguarde um pouquinho 😉';
 
   // ---------- conversa ----------
-  async function passo(est, txt) {
+  async function passo(est, txt, msg, tel) {
     const x = /^\s*\d{1,2}\s*$/.test(txt) ? parseInt(txt, 10) : NaN;
     const out = [];
-    const diz = (t) => out.push({ texto: t });
+    const diz = (t, extra) => out.push(Object.assign({ texto: t }, extra || {}));
+    // Dentro do "Pedir uma entrega": o robo_entrega cuida da conversa
+    if (est.modo === 'entrega' && entrega) {
+      const r = await entrega.passo(est, Object.assign({ texto: txt }, msg || {}), tel, diz);
+      return { out, pausar: r === 'pausar' };
+    }
     switch (est.etapa) {
       case 'menu':
-        if (x === 1) { diz('📦 O pedido de entrega por aqui está chegando em breve!\nPor enquanto, já chamei um atendente pra montar sua entrega 😉'); return { out, pausar: true }; }
+        if (x === 1) {
+          if (!entrega) { diz('📦 Já chamei um atendente pra montar sua entrega 😉'); return { out, pausar: true }; }
+          est.modo = 'entrega'; diz(entrega.inicio(est)); return { out };
+        }
         if (x === 2) { diz('🏪 Cadastre sua loja aqui:\n' + LINK_LOJA + '\n\nDepois do cadastro a gente aprova e você já pode pedir motoboys pelo painel.' + RODAPE); est.etapa = 'fim'; return { out }; }
         if (x === 3) { diz('🏍️ Faça seu cadastro de motoboy aqui:\n' + LINK_MOTOBOY + '\n\nAssim que for aprovado, é só abrir o app e começar a pegar entregas.' + RODAPE); est.etapa = 'fim'; return { out }; }
         if (x === 4) { est.etapa = 'faq_loja'; diz(LOJA_MENU); return { out }; }
@@ -121,8 +130,12 @@ module.exports = function instalarRoboAdmin(ctx) {
       if (!est.etapa || est.etapa === 'fim' || ultimo < agora - EXPIRA_MS) est = { etapa: 'novo' };
       let r;
       if (/^\s*[#*]+\s*$/.test(txt)) r = { out: [{ texto: ATENDENTE }], pausar: true };
-      else if (/^\s*\*?\s*(cancelar|cancela|sair)\s*\*?\s*[.!]*\s*$/i.test(txt)) { r = { out: [{ texto: '❌ Tudo bem, encerrei por aqui. Quando precisar é só mandar um *oi* 😉' }] }; est = { etapa: 'fim' }; }
-      else r = await passo(est, txt);
+      else if (/^\s*\*?\s*(cancelar|cancela|sair)\s*\*?\s*[.!]*\s*$/i.test(txt)) {
+        r = { out: [{ texto: '❌ Tudo bem, encerrei por aqui. Quando precisar é só mandar um *oi* 😉' }] }; est = { etapa: 'fim' };
+        // Pix ainda não pago: cancela também (se pagar depois, não vira pedido)
+        await pool.query("UPDATE robo_admin_entregas SET status='cancelado', atualizado_em=NOW() WHERE telefone=$1 AND status='aguardando_pix'", [tel]).catch(() => {});
+      }
+      else r = await passo(est, txt, { lat: b.lat, lng: b.lng }, tel);
       const pausa = r.pausar ? agora + PAUSA_ATENDENTE_MS : 0;
       if (r.pausar) est = { etapa: 'fim' };
       await pool.query(`INSERT INTO robo_admin_sessao (telefone, estado, pausado_ate, atualizado_em) VALUES ($1,$2,$3,$4)
@@ -134,7 +147,8 @@ module.exports = function instalarRoboAdmin(ctx) {
   // ---------- painel admin: liga / desliga ----------
   app.get('/admin/robo-admin', async (req, res) => {
     if (adminDe(req).erro) return res.status(401).json({ error: 'Faça login de novo como admin.' });
-    await pronto; res.json({ ativo: await roboLigado(), fd_aberto: await fdAberto() });
+    await pronto; let lj = null; try { lj = entrega ? await entrega.loja001() : null; } catch (e) {}
+    res.json({ ativo: await roboLigado(), fd_aberto: await fdAberto(), loja001: lj ? { nome: lj.name, usuario: lj.username, codigo: lj.custom_id } : null });
   });
   app.post('/admin/robo-admin', async (req, res) => {
     if (adminDe(req).erro) return res.status(401).json({ error: 'Faça login de novo como admin.' });

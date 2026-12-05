@@ -1032,5 +1032,5 @@ module.exports = function instalarAtendente(ctx) {
     } catch (e) { console.error('[ATENDENTE] cobrança Pix pedido #' + pedidoId + ':', e.message); }
   }
 
-  return { processar, PRECO_MSG, fecharAtendimento };
+  return { processar, PRECO_MSG, fecharAtendimento, geo: { geocodificar, reverso, bairrosDaRua, kmRota, kmGoogle } };
 };
