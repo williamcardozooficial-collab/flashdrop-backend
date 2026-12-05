@@ -20,6 +20,7 @@ let _cf = null;
 let _cobpix = null; // Premium Cobranca Pix no WhatsApp (cobranca_pix.js)
 let _msgcli = null; // Premium mensagens pros clientes da loja (mensagens_clientes.js)
 let _atend = null; // Premium atendente do cardapio no WhatsApp (atendente_whatsapp.js)
+let _avisoLoja = null; // Avisos pro WhatsApp da loja: pedido novo e lembrete de encomenda (avisos_loja.js)
 let _agend = null; // Tempo de preparo e pedidos agendados (agendamento.js)
 
 // Registra um evento de aceite/cancelamento/timeout de motoboy num pedido, para
@@ -1400,6 +1401,7 @@ app.post('/orders', async (req, res) => {
   const d = req.body;
   // Cardapio com a Flash Drop fechada (chave do admin): o servidor marca so_cardapio e responde por aqui
   // Agendamento (encomendas): confere dia/hora e grava agendado_para no pedido (agendamento.js)
+  if (_avisoLoja) { try { _avisoLoja.antesDoPost(req, res); } catch (eAv) { console.error('[AVISO_LOJA]', eAv.message); } }
   if (_agend && await _agend.antesDoPost(req, res)) return;
   if (_cf && await _cf.antesDoPost(req, res)) return;
   // Horario de funcionamento: fechado -> nao cria pedido (exceto admin)
@@ -5302,6 +5304,7 @@ _cf = require('./cardapio_fechado')({ app, pool, axios, sanitize, tokenDe: _toke
 _cobpix = require('./cobranca_pix')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _msgcli = require('./mensagens_clientes')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _agend = require('./agendamento')({ app, pool, tokenDe: _tokenDe });
+_avisoLoja = require('./avisos_loja')({ app, pool, axios, tokenDe: _tokenDe, lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _atend = require('./atendente_whatsapp')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotSecret: _LOJA_BOT_SECRET_ROTA, calcTele: (d) => _freteCheioCalculado(d), disponibilidadePagamento, estadoFuncionamento, configFuncionamento: _configFuncionamento, gerarPix: require('./cobranca_pix').gerarPixCopiaCola, porta: PORT });
 // Testes automatizados (so com FD_TEST=1): acesso aos jobs para simular o tempo
 if (process.env.FD_TEST === '1') global.__fdTest = { autoOffline: checkMotoboyAutoOffline, offlineDiario: checkOfflineDiarioMotoboys, msgDisponivelSecundario: _msgDisponivelSecundario, msgPreparoSecundario: _msgPreparoSecundario, checkLateArrivals, checkAndLaunchOrders, histDisponivel: _histDisponivel, premiacaoRota: _premiacaoRota, rota: () => _rota };

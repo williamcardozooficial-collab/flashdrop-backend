@@ -101,6 +101,7 @@ module.exports = function instalarAgendamento(ctx) {
       if (quando < minimo) { res.status(400).json({ error: 'Esse horário é cedo demais: a loja precisa de pelo menos ' + textoPrazo(prazo) + ' pra preparar. Escolha outro horário.', agendamento: true }); return true; }
       if (quando > Date.now() + MAX_DIAS * 86400000) { res.status(400).json({ error: 'Escolha uma data mais próxima.', agendamento: true }); return true; }
       if (!dentroDoHorario(horarios(l), quando)) { res.status(400).json({ error: 'A loja não entrega nesse horário. Escolha outro.', agendamento: true }); return true; }
+      d._agendado = quando;
       d.obs_entrega_loja = ['📅 AGENDADO: ' + fmtQuando(quando), d.obs_entrega_loja].filter(Boolean).join(' | ');
       const jsonOrig = res.json.bind(res);
       res.json = function (body) {

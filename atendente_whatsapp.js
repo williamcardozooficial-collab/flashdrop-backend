@@ -448,6 +448,8 @@ module.exports = function instalarAtendente(ctx) {
   async function processar(b) {
     const tel = telBR(b.phone); if (tel.length < 8) return [];
     const loja = await dadosLoja(b.lojaId); if (!loja || !loja.atend_ativo || !loja.loja_online) return [];
+    // Numero que a loja botou pra receber os avisos: e da propria loja, o robo nao atende como cliente
+    try { const av = (await pool.query('SELECT aviso_loja_tel FROM users WHERE id=$1', [loja.id])).rows[0]; if (av && av.aviso_loja_tel && String(av.aviso_loja_tel).replace(/\D/g, '').slice(-8) === tel.slice(-8)) return []; } catch (e) {}
     let s = (await pool.query('SELECT * FROM atend_sessao WHERE loja_id=$1 AND telefone=$2', [loja.id, tel])).rows[0];
     const agora = Date.now();
     if (s && (parseInt(s.pausado_ate, 10) || 0) > agora) return []; // loja atendendo
@@ -555,7 +557,7 @@ module.exports = function instalarAtendente(ctx) {
           const f = estadoFuncionamento(await configFuncionamento(), Date.now());
           let cfAtivo = false; try { cfAtivo = !!((await pool.query('SELECT cardapio_fechado_ativo FROM settings WHERE id=1')).rows[0] || {}).cardapio_fechado_ativo; } catch (e) {}
           const fdFechado = !!(f && f.aberto_agora === false);
-          est.fechado = fdFechado || (cfAtivo && loja.loja_cardapio_entrega === 'propria');
+          est.fechado = fdFechado || (cfAtivo && loja.loja_cardapio_entrega === 'propria'); est.cfAtivo = cfAtivo;
           if (fdFechado && !cfAtivo) { diz('No momento os pedidos estão só pelo cardápio virtual 😉\n' + linkDe(loja)); return; }
           return irCats(loja, est, diz);
         }
@@ -929,6 +931,8 @@ module.exports = function instalarAtendente(ctx) {
     return (parseFloat(loja.credit) || 0) - bloq >= PRECO_PIX;
   }
   async function irPagamento(loja, est, diz) {
+    // Encomenda: com o cardapio fechado ligado vai pro card da loja (taxinha), no dia ela escolhe Flash Drop ou entrega propria
+    if (est.agendado_para && est.cfAtivo) est.fechado = true;
     if (est.fechado) {
       // Pedido do cardapio fechado: pagamento combinado com a loja; tele por km (ou a loja informa, se ela marcou "sem valor")
       est.pag = null;

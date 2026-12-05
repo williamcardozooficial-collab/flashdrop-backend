@@ -81,6 +81,9 @@ module.exports = function instalarCardapioFechado(ctx) {
       if (requisicaoDoAdmin(req)) return false;
       const lp = await pool.query("SELECT loja_cardapio_entrega FROM users WHERE username=$1 AND role='loja'", [d.loja_user]).catch(() => ({ rows: [] }));
       m = await modoDaLoja(lp.rows[0]);
+      // Encomenda (agendada): com a chave do admin ligada vai sempre pro card da loja, como o cardapio fechado (paga a taxinha);
+      // no dia a loja escolhe se manda pro Flash Drop ou entrega ela mesma. d._agendado so existe depois de agendamento.js conferir.
+      if (!m.modo && m.ativo && d._agendado) m = Object.assign({}, m, { modo: true, agendado: true });
       if (!m.modo) {
         // Pagina antiga mandando "combinar com a loja" dentro do horario: nunca vira pedido normal (iria para os motoboys sem forma de pagamento)
         if (tipo === PAGAMENTO_SO_CARDAPIO && !m.fechado) { res.status(400).json({ error: MSG_FORMA }); return true; }
@@ -122,6 +125,7 @@ module.exports = function instalarCardapioFechado(ctx) {
           num(d.coleta_lat), num(d.coleta_lng), retirada ? null : num(d.entrega_lat), retirada ? null : num(d.entrega_lng), m.taxa, frete, retirada, freteLoja]
       );
       console.log('[CARDAPIO_FECHADO] Pedido #' + ins.rows[0].id + ' recebido para a loja ' + loja.username);
+      if (d._agendado) await pool.query('UPDATE orders SET agendado_para=$2 WHERE id=$1', [ins.rows[0].id, d._agendado]).catch((e) => console.error('[CARDAPIO_FECHADO] agendado:', e.message));
       res.json({ ok: true, id: ins.rows[0].id, so_cardapio: true, status: 'novo' });
       return true;
     } catch (e) {
@@ -134,7 +138,7 @@ module.exports = function instalarCardapioFechado(ctx) {
   // ---------- visao dos dados ----------
   // Lista de pedidos: so_cardapio so aparece para a loja dona (com o login dela). Antes do aceite: so nome e telefone.
   function ocultar(o) {
-    return { id: o.id, status: o.status, plataforma: o.plataforma, so_cardapio: true, so_cardapio_aceito_em: null, so_cardapio_taxa: o.so_cardapio_taxa, loja_user: o.loja_user, loja_name: o.loja_name, nome_cliente: o.nome_cliente, telefone_cliente: o.telefone_cliente, created_at: o.created_at };
+    return { id: o.id, status: o.status, plataforma: o.plataforma, so_cardapio: true, so_cardapio_aceito_em: null, so_cardapio_taxa: o.so_cardapio_taxa, loja_user: o.loja_user, loja_name: o.loja_name, nome_cliente: o.nome_cliente, telefone_cliente: o.telefone_cliente, created_at: o.created_at, agendado_para: o.agendado_para || null };
   }
   function filtrarLista(rows, req) {
     if (!rows.some((o) => o.so_cardapio)) return rows;
@@ -168,7 +172,7 @@ module.exports = function instalarCardapioFechado(ctx) {
     const base = String(o.endereco_entrega || '');
     const endereco = [base].concat([o.complemento_entrega, o.bairro_destino].filter((x) => x && base.indexOf(x) === -1)).filter(Boolean).join(', ');
     return '📋 Pedido confirmado! #' + o.id + '\n\n' +
-      'Seu pedido foi recebido com sucesso e já está em preparação. 🧑‍🍳🍔\n\n' +
+      (parseInt(o.agendado_para, 10) > 0 ? 'Sua encomenda foi recebida com sucesso. 🧑‍🍳\n📅 Entrega agendada: *' + fmtAg(o.agendado_para) + '*\n\n' : 'Seu pedido foi recebido com sucesso e já está em preparação. 🧑‍🍳🍔\n\n') +
       (o.so_cardapio_retirada
         ? '🏪 Retire o pedido na loja.\n' + (o.endereco_coleta ? '📍 Endereço da loja: ' + o.endereco_coleta + '\n' : '')
         : '🛵 A entrega será feita pela loja.\n📍 Endereço de entrega: ' + endereco + '\n' + (o.so_cardapio_frete_loja ? '🧾 A loja vai informar o valor da entrega.\n' : '')) +
@@ -176,6 +180,12 @@ module.exports = function instalarCardapioFechado(ctx) {
       '⏳ Agora é só aguardar! 🎉';
   }
 
+  function fmtAg(ms) {
+    const d = new Date(parseInt(ms, 10) - 3 * 3600000);
+    const DIAS = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
+    const p = (x) => String(x).padStart(2, '0');
+    return DIAS[d.getUTCDay()] + ', ' + p(d.getUTCDate()) + '/' + p(d.getUTCMonth() + 1) + ' às ' + p(d.getUTCHours()) + ':' + p(d.getUTCMinutes());
+  }
   function msgFrete(o, frete) {
     const total = r2((parseFloat(o.valor_pedido) || 0) + frete);
     return '🛵 Pedido #' + o.id + '\n\nTaxa de entrega: ' + fmtR(frete) + '\nTotal do pedido: ' + fmtR(total) +
@@ -325,7 +335,7 @@ module.exports = function instalarCardapioFechado(ctx) {
     const lr = await pool.query("SELECT loja_entrega_modo, loja_entrega_valor, loja_permite_retirada, loja_cardapio_entrega, loja_cf_formas FROM users WHERE id=$1 AND role='loja'", [parseInt(req.query.loja_id) || 0]);
     const l = lr.rows[0] || {};
     const m = await modoDaLoja(l);
-    res.json({ modo: m.modo, propria: m.propria, entrega_modo: modoEntrega(l), entrega_fixo: modoEntrega(l) === 'fixo' ? r2(l.loja_entrega_valor) : null, permite_retirada: l.loja_permite_retirada === true, pagamento: PAGAMENTO_SO_CARDAPIO,
+    res.json({ modo: m.modo, propria: m.propria, chave: m.ativo, entrega_modo: modoEntrega(l), entrega_fixo: modoEntrega(l) === 'fixo' ? r2(l.loja_entrega_valor) : null, permite_retirada: l.loja_permite_retirada === true, pagamento: PAGAMENTO_SO_CARDAPIO,
       formas: formasCf(l).map((id) => ({ id, nome: FORMAS_CF[id] })) });
   }));
   // Loja: "Valor da plataforma" ou "Sem valor de entrega"; "Permitir retirada na loja" (padrao NAO)
