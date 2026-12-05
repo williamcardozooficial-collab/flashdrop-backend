@@ -85,9 +85,13 @@ module.exports = function instalarAtendente(ctx) {
   const TEXTO_SUG = '🥤 Que tal uma bebida pra acompanhar?';
   function idsSug(u) { return String(u.atend_sug_prods || '').split(',').map((x) => parseInt(x, 10)).filter((x) => x > 0); }
   // Formas que a loja marcou pro robo oferecer: dinheiro, cartao, pix
+  const FORMAS_ATEND = ['dinheiro', 'aprox', 'maquina', 'pix'];
   function formasAtend(u) {
-    const v = u.atend_formas === null || u.atend_formas === undefined ? 'dinheiro,cartao,pix' : String(u.atend_formas);
-    return v.split(',').map((x) => x.trim()).filter((x) => ['dinheiro', 'cartao', 'pix'].indexOf(x) !== -1);
+    // aprox = cartao por aproximacao (so com entrega do Flash Drop); maquina = maquina de cartao. 'cartao' antigo = as duas.
+    const v = u.atend_formas === null || u.atend_formas === undefined ? 'dinheiro,aprox,maquina,pix' : String(u.atend_formas);
+    const out = [];
+    v.split(',').map((x) => x.trim()).forEach((x) => { (x === 'cartao' ? ['aprox', 'maquina'] : [x]).forEach((y) => { if (FORMAS_ATEND.indexOf(y) !== -1 && out.indexOf(y) === -1) out.push(y); }); });
+    return out;
   }
   async function lojaDoToken(req, res) {
     const lj = tokenDe(req, 'loja'); if (!lj) { res.status(401).json({ error: 'Faça login de novo na loja.' }); return null; }
@@ -107,7 +111,7 @@ module.exports = function instalarAtendente(ctx) {
       await pronto; const u = await lojaDoToken(req, res); if (!u) return;
       const b = req.body || {};
       if (Array.isArray(b.formas)) {
-        const fs = b.formas.map(String).filter((x) => ['dinheiro', 'cartao', 'pix'].indexOf(x) !== -1);
+        const fs = b.formas.map(String).filter((x) => FORMAS_ATEND.indexOf(x) !== -1);
         if (!fs.length) return res.status(400).json({ error: 'Deixe pelo menos uma forma de pagamento marcada.' });
         await pool.query('UPDATE users SET atend_formas=$2 WHERE id=$1', [u.id, fs.join(',')]);
       }
@@ -417,7 +421,7 @@ module.exports = function instalarAtendente(ctx) {
   const totalItens = (car) => car.reduce((s, i) => s + (parseFloat(i.preco) || 0), 0);
   function linhasCarrinho(car) { return car.map((i, k) => '• ' + i.nome + (i.adicionais && i.adicionais.length ? ' (' + i.adicionais.map((a) => a.replace(/^[^:]+:\s*/, '').replace(/\s*\(\+R\$[\d.]+\)/, '')).join(', ') + ')' : '') + ' – ' + reais(i.preco) + (i.obs ? '\n   📝 ' + i.obs : '')).join('\n'); }
   const msgCarrinho = (car) => '🛒 *Seu pedido até agora:*\n' + linhasCarrinho(car) + '\n\nTotal dos produtos: *' + reais(totalItens(car)) + '*\n\nO que deseja fazer?\n' + n(1) + 'Adicionar mais produtos\n' + n(2) + 'Finalizar pedido\n' + n(3) + 'Remover um item';
-  const NOME_PAG = { pix_direto: '💸 PIX', dinheiro: '💵 Dinheiro', cartao_credito: '💳 Cartão (maquininha)', cartao_debito: '💳 Cartão (maquininha)', cartao_aproximacao: '💳 Cartão por aproximação', cartao: '💳 Cartão (maquininha)' };
+  const NOME_PAG = { pix_direto: '💸 PIX', dinheiro: '💵 Dinheiro', cartao_credito: '💳 Máquina de cartão', cartao_debito: '💳 Máquina de cartão', cartao_aproximacao: '💳 Cartão por aproximação', cartao: '💳 Máquina de cartão (da loja)' };
   function formasDe(loja) {
     let f = String(loja.loja_formas_pagamento || '').split(',').map((x) => x.trim()).filter(Boolean);
     if (!f.length) f = ['pix', 'dinheiro', 'cartao_credito'];
@@ -425,8 +429,8 @@ module.exports = function instalarAtendente(ctx) {
   }
   const AVISO_PAG = {
     dinheiro: '⚠️ O motoboy pode estar sem troco. Nesse caso o troco pode voltar pra você por Pix.',
-    cartao_credito: '⚠️ Pagamento no cartão somente por aproximação.',
-    cartao_debito: '⚠️ Pagamento no cartão somente por aproximação.',
+    cartao_credito: '⚠️ Na máquina de cartão a tele é cobrada ida e volta (o motoboy leva a máquina e volta na loja).',
+    cartao_debito: '⚠️ Na máquina de cartão a tele é cobrada ida e volta (o motoboy leva a máquina e volta na loja).',
     cartao_aproximacao: '⚠️ Pagamento no cartão somente por aproximação.'
   };
 
@@ -912,16 +916,18 @@ module.exports = function instalarAtendente(ctx) {
     let ids;
     if (est.fechado) {
       // Cardapio fechado: entrega da loja, entao vale o que a loja marcou (dinheiro / cartao na maquininha da loja / pix)
-      ids = marc.filter((x) => x !== 'pix').map((x) => x === 'cartao' ? 'cartao' : x);
+      ids = marc.filter((x) => x === 'dinheiro' || x === 'maquina').map((x) => x === 'maquina' ? 'cartao' : x);
       if (pixOk) ids.push('pix_direto');
       est.formas = ids.map((id) => ({ id }));
     } else {
-      ids = formasDe(loja).filter((id) => id !== 'pix_direto' && marc.indexOf(id.indexOf('cartao') === 0 ? 'cartao' : id) !== -1);
+      const marcaDe = (id) => id === 'cartao_aproximacao' ? 'aprox' : (id === 'cartao_credito' || id === 'cartao_debito') ? 'maquina' : id;
+      ids = formasDe(loja).filter((id) => id !== 'pix_direto' && marc.indexOf(marcaDe(id)) !== -1);
+      if (ids.indexOf('cartao_credito') !== -1) ids = ids.filter((id) => id !== 'cartao_debito'); // uma linha so pra maquina
       if (pixOk) ids.push('pix_direto');
       est.formas = ids.map((id) => ({ id, indisponivel: (id === 'dinheiro' && !disp.dinheiro_disponivel) || (id === 'cartao_aproximacao' && !disp.cartao_aproximacao_disponivel) }));
     }
     if (!est.formas.length) est.formas = [{ id: 'dinheiro' }];
-    return '💰 Como você vai pagar?\n\n' + est.formas.map((f, i) => n(i + 1) + NOME_PAG[f.id] + (f.indisponivel ? ' (indisponível agora)' : '') + (f.id === 'cartao_credito' || f.id === 'cartao_debito' ? ' – só aproximação' : '') + (f.id === 'pix_direto' ? ' (código Pix aqui no WhatsApp)' : '')).join('\n');
+    return '💰 Como você vai pagar?\n\n' + est.formas.map((f, i) => n(i + 1) + NOME_PAG[f.id] + (f.indisponivel ? ' (indisponível agora)' : '') + (f.id === 'cartao_credito' || f.id === 'cartao_debito' ? ' – a tele é cobrada ida e volta' : '') + (f.id === 'cartao_aproximacao' ? ' – somente por aproximação' : '') + (f.id === 'pix_direto' ? ' (código Pix aqui no WhatsApp)' : '')).join('\n');
   }
   // Pix pelo robo: precisa da chave do Premium de confirmacao e saldo pros R$ 0,50 (ou estar no teste gratis dele)
   async function podePix(loja) {
