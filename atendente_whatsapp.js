@@ -402,7 +402,7 @@ module.exports = function instalarAtendente(ctx) {
     const pares = [];
     let resto = t.replace(/\b([a-z])\s?(\d{1,2})\b/gi, (m0, L, d) => { pares.push({ gi: LETRAS.indexOf(L.toUpperCase()), oi: parseInt(d, 10) - 1, cod: L.toUpperCase() + d }); return ' '; });
     // so um grupo: aceita numero puro tambem ("1 2")
-    if (gs.length === 1) resto = resto.replace(/\b(\d{1,2})\b/g, (m0, d) => { if (d !== '0') pares.push({ gi: 0, oi: parseInt(d, 10) - 1, cod: 'A' + d }); return ' '; });
+    if (gs.length === 1) resto = resto.replace(/\b(\d{1,2})\b/g, (m0, d) => { if (d === '0' || d === '00') return m0; pares.push({ gi: 0, oi: parseInt(d, 10) - 1, cod: 'A' + d }); return ' '; });
     const zero = /(^|\s)0(\s|$)/.test(resto); resto = resto.replace(/(^|\s)0(?=\s|$)/g, ' ');
     const sobra = (' ' + resto.replace(/[,;+]/g, ' ') + ' ').replace(/\s(e|mais|com)\s/gi, ' ').replace(/\s+/g, ' ').trim();
     if (!obs && /[a-zà-ú]{3,}/i.test(sobra)) obs = sobra; // "A1 sem cebola" -> obs
