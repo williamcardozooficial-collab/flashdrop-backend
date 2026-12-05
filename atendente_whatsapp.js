@@ -23,6 +23,10 @@ module.exports = function instalarAtendente(ctx) {
   const urlInterna = ctx.urlInterna || ('http://127.0.0.1:' + porta);
   app.locals.atendCriando = app.locals.atendCriando || new Set();
   const r2 = (v) => Math.round((parseFloat(v) || 0) * 100) / 100;
+  // Quantidade minima (minimos.js): o produto entra como UMA linha com qtd (preco unitario x qtd) e sem observacao
+  const qtdL = (i) => Math.max(1, parseInt(i && i.qtd, 10) || 1);
+  const valL = (i) => (parseFloat(i && i.preco) || 0) * qtdL(i);
+  const qMin = (p) => { const q = parseInt(p && p.qtd_min, 10) || 0; return q > 1 ? q : 0; };
   const reais = (v) => 'R$ ' + r2(v).toFixed(2).replace('.', ',');
   const soDig = (t) => String(t || '').replace(/\D/g, '');
   const fim10 = (t) => soDig(t).slice(-10);
@@ -151,7 +155,7 @@ module.exports = function instalarAtendente(ctx) {
     const comp = [e.complemento, e.bloco ? 'Bloco ' + e.bloco : '', e.apto ? 'Apto ' + e.apto : ''].filter(Boolean).join(' ');
     return {
       nome: est.nome || '', etapa: est.etapa || '',
-      itens: (est.carrinho || []).map((i) => ({ id: i.id || null, nome: i.nome, preco: parseFloat(i.preco) || 0, adicionais: i.adicionais || [], obs: i.obs || '' })),
+      itens: (est.carrinho || []).map((i) => ({ id: i.id || null, nome: (qtdL(i) > 1 ? qtdL(i) + 'x ' : '') + i.nome, preco: r2(valL(i)), adicionais: i.adicionais || [], obs: i.obs || '' })),
       end: (e.rua || e.lat) ? { rua: e.rua || '', numero: e.numero || '', complemento: comp, bairro: e.bairro || '', cidade: e.cidade || '', ref: e.ref || '', lat: e.lat || null, lng: e.lng || null } : null,
       km: est.km || null, tele: est.tele || est.teleBase || null, pag: est.pag || null, troco: est.troco || null
     };
@@ -362,7 +366,7 @@ module.exports = function instalarAtendente(ctx) {
     let m = null; varsDe(p).forEach((g) => g.opcoes.forEach((o) => { const x = parseFloat(o.preco); if (x > 0 && (m === null || x < m)) m = x; }));
     return m !== null ? 'a partir de ' + reais(m) : '';
   }
-  const msgProds = (cat) => '*' + String(cat.nome).toUpperCase() + '*\n\n' + cat.prods.map((p, i) => n(i + 1) + nomeProd(p) + (precoProd(p) ? ' – ' + precoProd(p) : '')).join('\n') + '\n\n' + n(0) + 'Voltar às categorias';
+  const msgProds = (cat) => '*' + String(cat.nome).toUpperCase() + '*\n\n' + cat.prods.map((p, i) => n(i + 1) + nomeProd(p) + (precoProd(p) ? ' – ' + precoProd(p) + (qMin(p) ? ' cada' : '') : '') + (qMin(p) ? ' (mínimo ' + qMin(p) + ' un.)' : '')).join('\n') + '\n\n' + n(0) + 'Voltar às categorias';
   function msgGrupo(p, g) {
     const max = parseInt(g.qtd, 10) || 0;
     const regra = g.obrigatorio ? (max === 1 ? 'Escolha 1 (obrigatório)' : 'Obrigatório' + (max > 1 ? ', escolha até ' + max : ', escolha quantas quiser')) : (max === 1 ? 'Opcional, escolha 1' : 'Opcional' + (max > 1 ? ', escolha até ' + max : ', escolha quantas quiser'));
@@ -386,7 +390,7 @@ module.exports = function instalarAtendente(ctx) {
     const temObrig = gs.some((g) => g.obrigatorio);
     txt += '\n✍️ Responda *numa mensagem só* com os códigos separados por *vírgula*. Pra pedir 2 do mesmo, repita o código.';
     txt += '\nEx: *' + ex.join(', ') + '* = ' + exNomes.join(' e ');
-    txt += '\n📝 Observação vai junto: *' + ex[0] + ', obs sem cebola*';
+    if (!qMin(p)) txt += '\n📝 Observação vai junto: *' + ex[0] + ', obs sem cebola*';
     if (!temObrig) txt += '\nNão quer nenhum? Responda 0️⃣.';
     return txt;
   }
@@ -420,8 +424,8 @@ module.exports = function instalarAtendente(ctx) {
     }));
     return { extra, ad, obs: obs.slice(0, 200) };
   }
-  const totalItens = (car) => car.reduce((s, i) => s + (parseFloat(i.preco) || 0), 0);
-  function linhasCarrinho(car) { return car.map((i, k) => '• ' + i.nome + (i.adicionais && i.adicionais.length ? ' (' + i.adicionais.map((a) => a.replace(/^[^:]+:\s*/, '').replace(/\s*\(\+R\$[\d.]+\)/, '')).join(', ') + ')' : '') + ' – ' + reais(i.preco) + (i.obs ? '\n   📝 ' + i.obs : '')).join('\n'); }
+  const totalItens = (car) => car.reduce((s, i) => s + valL(i), 0);
+  function linhasCarrinho(car) { return car.map((i, k) => '• ' + (qtdL(i) > 1 ? qtdL(i) + 'x ' : '') + i.nome + (i.adicionais && i.adicionais.length ? ' (' + i.adicionais.map((a) => a.replace(/^[^:]+:\s*/, '').replace(/\s*\(\+R\$[\d.]+\)/, '')).join(', ') + ')' : '') + ' – ' + reais(valL(i)) + (i.obs ? '\n   📝 ' + i.obs : '')).join('\n'); }
   const msgCarrinho = (car) => '🛒 *Seu pedido até agora:*\n' + linhasCarrinho(car) + '\n\nTotal dos produtos: *' + reais(totalItens(car)) + '*\n\nO que deseja fazer?\n' + n(1) + 'Adicionar mais produtos\n' + n(2) + 'Finalizar pedido\n' + n(3) + 'Remover um item';
   const NOME_PAG = { pix_direto: '💸 PIX', dinheiro: '💵 Dinheiro', cartao_credito: '💳 Máquina de cartão (entregador Flash Drop)', cartao_debito: '💳 Máquina de cartão (entregador Flash Drop)', cartao_aproximacao: '💳 Cartão por aproximação', cartao: '💳 Máquina de cartão (entregador da loja)', aprox_loja: '💳 Cartão por aproximação' };
   function formasDe(loja) {
@@ -598,6 +602,7 @@ module.exports = function instalarAtendente(ctx) {
         est.atual = { id: p.id, gi: 0, escolhas: [] };
         const gs = varsDe(p);
         if (gs.length) { est.etapa = 'adic'; diz(msgAdic(p, gs)); return; }
+        if (qMin(p)) return pedirQtd(p, est, diz, r2(p.preco), []);
         est.etapa = 'obs'; diz('*' + nomeProd(p).toUpperCase() + '* – ' + reais(p.preco) + '\n\nAlguma observação? (ex: sem cebola)\nEscreva aqui ou responda 0️⃣ pra pular.'); return;
       }
       case 'adic': {
@@ -617,6 +622,7 @@ module.exports = function instalarAtendente(ctx) {
           return;
         }
         if (r.erro) { est.atual.adicPrev = ''; est.atual.adicFaltam = null; diz(r.erro); return; }
+        if (qMin(p)) return pedirQtd(p, est, diz, r2((parseFloat(p.preco) || 0) + r.extra), r.ad);
         est.carrinho = est.carrinho || [];
         est.carrinho.push({ id: p.id, nome: nomeProd(p), preco: r2((parseFloat(p.preco) || 0) + r.extra), adicionais: r.ad, obs: r.obs, valido_promocao: p.valido_promocao !== false });
         est.atual = null; est.etapa = 'carrinho';
@@ -636,22 +642,35 @@ module.exports = function instalarAtendente(ctx) {
         est.atual.escolhas[est.atual.gi] = esc.map((k) => k - 1);
         est.atual.gi++;
         if (gs[est.atual.gi]) { diz(msgGrupo(p, gs[est.atual.gi])); return; }
+        if (qMin(p)) { const ex = extraEscolhas(p, est.atual.escolhas); return pedirQtd(p, est, diz, r2((parseFloat(p.preco) || 0) + ex.extra), ex.ad); }
         est.etapa = 'obs'; diz('Alguma observação? (ex: sem cebola)\nEscreva aqui ou responda 0️⃣ pra pular.'); return;
       }
       case 'obs': {
         const p = await produto(loja, est.atual && est.atual.id); if (!p) return irCats(loja, est, diz);
         const gs = varsDe(p); let extra = 0; const ad = [];
         (est.atual.escolhas || []).forEach((lst, gi) => (lst || []).forEach((oi) => { const g = gs[gi]; const o = g && g.opcoes[oi]; if (o) { const pr = parseFloat(o.preco) || 0; extra += pr; ad.push(g.nome + ': ' + o.nome + (pr > 0 ? ' (+R$' + pr.toFixed(2) + ')' : '')); } }));
+        if (qMin(p)) return pedirQtd(p, est, diz, r2((parseFloat(p.preco) || 0) + extra), ad);
         const obs = /^\s*0\s*$/.test(t) ? '' : t.slice(0, 200);
         est.carrinho = est.carrinho || [];
         est.carrinho.push({ id: p.id, nome: nomeProd(p), preco: r2((parseFloat(p.preco) || 0) + extra), adicionais: ad, obs, valido_promocao: p.valido_promocao !== false });
         est.atual = null; est.etapa = 'carrinho';
         diz('✅ Adicionado!\n\n' + msgCarrinho(est.carrinho)); return;
       }
+      case 'qtd': {
+        const p = await produto(loja, est.atual && est.atual.id); if (!p) return irCats(loja, est, diz);
+        const min = qMin(p) || 1; const q = parseInt(String(t).replace(/\D/g, ''), 10) || 0;
+        if (!q) { diz('Responda só o *número* de unidades, ex: *' + min + '*'); return; }
+        if (q < min) { diz('😉 O mínimo desse produto é *' + min + ' unidades*. Quantas unidades você quer?'); return; }
+        if (q > 100000) { diz('Quantidade muito alta 😅 Quantas unidades você quer?'); return; }
+        est.carrinho = est.carrinho || [];
+        est.carrinho.push({ id: p.id, nome: nomeProd(p), preco: est.atual.precoUn, qtd: q, adicionais: est.atual.adUn || [], obs: '', valido_promocao: p.valido_promocao !== false });
+        est.atual = null; est.etapa = 'carrinho';
+        diz('✅ Adicionado!\n\n' + msgCarrinho(est.carrinho)); return;
+      }
       case 'carrinho':
         if (x === 1) return irCats(loja, est, diz);
-        if (x === 2) { if (await oferecerSugestao(loja, est, diz)) return; return iniciarEndereco(loja, tel, est, diz); }
-        if (x === 3) { est.etapa = 'remover'; diz('Qual item você quer remover?\n\n' + est.carrinho.map((i, k) => n(k + 1) + i.nome + ' – ' + reais(i.preco)).join('\n') + '\n' + n(0) + 'Voltar'); return; }
+        if (x === 2) { if (await faltaMinimo(loja, est, diz)) return; if (await oferecerSugestao(loja, est, diz)) return; return iniciarEndereco(loja, tel, est, diz); }
+        if (x === 3) { est.etapa = 'remover'; diz('Qual item você quer remover?\n\n' + est.carrinho.map((i, k) => n(k + 1) + (qtdL(i) > 1 ? qtdL(i) + 'x ' : '') + i.nome + ' – ' + reais(valL(i))).join('\n') + '\n' + n(0) + 'Voltar'); return; }
         naoEntendi(); diz(msgCarrinho(est.carrinho)); return;
       case 'sugestao': {
         const ps = est.sugLista || [];
@@ -661,6 +680,7 @@ module.exports = function instalarAtendente(ctx) {
         est.atual = { id: p.id, gi: 0, escolhas: [] };
         const gs = varsDe(p);
         if (gs.length) { est.etapa = 'adic'; diz(msgAdic(p, gs)); return; }
+        if (qMin(p)) return pedirQtd(p, est, diz, r2(p.preco), []);
         est.etapa = 'obs'; diz('*' + nomeProd(p).toUpperCase() + '* – ' + reais(p.preco) + '\n\nAlguma observação?\nEscreva aqui ou responda 0️⃣ pra pular.'); return;
       }
       case 'remover':
@@ -900,6 +920,27 @@ module.exports = function instalarAtendente(ctx) {
     est.etapa = 'sugestao'; diz(est.sugTxt); return true;
   }
   async function produto(loja, id) { if (!id) return null; return (await pool.query('SELECT * FROM produtos WHERE id=$1 AND loja_id=$2 AND ativo IS NOT FALSE', [id, loja.id])).rows[0] || null; }
+  // Produto com quantidade minima: pergunta quantas unidades (sem observacao)
+  function pedirQtd(p, est, diz, precoUn, ad) {
+    est.atual = Object.assign(est.atual || { id: p.id }, { precoUn: r2(precoUn), adUn: ad || [] });
+    est.etapa = 'qtd';
+    diz('*' + nomeProd(p).toUpperCase() + '* – ' + reais(precoUn) + ' cada\n\nQuantas unidades você quer? (mínimo *' + qMin(p) + '*)\nResponda só o número, ex: *' + qMin(p) + '*');
+  }
+  function extraEscolhas(p, escolhas) {
+    const gs = varsDe(p); let extra = 0; const ad = [];
+    (escolhas || []).forEach((lst, gi) => (lst || []).forEach((oi) => { const g = gs[gi]; const o = g && g.opcoes[oi]; if (o) { const pr = parseFloat(o.preco) || 0; extra += pr; ad.push(g.nome + ': ' + o.nome + (pr > 0 ? ' (+R$' + pr.toFixed(2) + ')' : '')); } }));
+    return { extra, ad };
+  }
+  // Pedido minimo da loja (soma dos produtos): nao deixa finalizar abaixo dele
+  async function faltaMinimo(loja, est, diz) {
+    const mm = ctx.minimos; if (!mm) return false;
+    let min = 0; try { min = mm.minimoDe(await mm.lojaPor(loja.id)); } catch (e) { return false; }
+    const sub = totalItens(est.carrinho || []);
+    if (!(min > 0) || sub + 0.005 >= min) return false;
+    est.etapa = 'carrinho';
+    diz('😉 O pedido mínimo da loja é *' + reais(min) + '* em produtos. Faltam *' + reais(min - sub) + '*.\n\n' + msgCarrinho(est.carrinho));
+    return true;
+  }
   async function irCats(loja, est, diz) { const cats = await cardapio(loja); if (!cats.length) { est.etapa = 'menu'; diz('O cardápio ainda está vazio 😕 Peça pelo link: ' + linkDe(loja)); return; } est.etapa = 'cats'; diz(msgCats(cats, (est.carrinho || []).length)); }
   async function reenviar(loja, est, diz) { if (est.etapa === 'menu' || est.etapa === 'novo') { est.etapa = 'menu'; diz(msgMenu(loja)); } else if (est.etapa === 'carrinho') diz(msgCarrinho(est.carrinho)); else if (est.etapa === 'resumo' && est.resumoTxt) diz(est.resumoTxt); }
   const msgTipo = () => 'É *casa* ou *apartamento*?\n' + n(1) + 'Casa\n' + n(2) + 'Apartamento / condomínio';
@@ -975,7 +1016,7 @@ module.exports = function instalarAtendente(ctx) {
   }
   async function irResumo(loja, est, diz) {
     est.tele = est.fechado ? (est.teleBase || 0) : await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: est.pag });
-    const sub = totalItens(est.carrinho); const subPromo = est.carrinho.reduce((s, i) => s + (i.valido_promocao !== false ? i.preco : 0), 0);
+    const sub = totalItens(est.carrinho); const subPromo = est.carrinho.reduce((s, i) => s + (i.valido_promocao !== false ? valL(i) : 0), 0);
     est.desconto = 0; est.promo = null;
     try { const r = await axios.post(urlInterna + '/loja-promocoes/calcular-desconto', { loja_id: loja.id, subtotal: subPromo, forma_pagamento: est.pag, valor_frete: est.tele }, { timeout: 8000 }); est.desconto = r2(r.data && r.data.desconto); est.promo = r.data && r.data.promo ? r.data.promo.nome : null; } catch (e) {}
     est.produtos = r2(Math.max(0, sub - est.desconto));
@@ -990,7 +1031,7 @@ module.exports = function instalarAtendente(ctx) {
   }
   async function confirmar(loja, tel, est, diz, pausar) {
     const e = est.end; const el = enderecoLoja(loja);
-    const itens = est.carrinho.map((i) => '1x ' + i.nome + (i.adicionais && i.adicionais.length ? ' [' + i.adicionais.join(' | ') + ']' : '') + (i.obs ? ' (obs: ' + i.obs + ')' : '') + ' (R$' + (parseFloat(i.preco) || 0).toFixed(2) + ')').join(' | ');
+    const itens = est.carrinho.map((i) => qtdL(i) + 'x ' + i.nome + (i.adicionais && i.adicionais.length ? ' [' + i.adicionais.join(' | ') + ']' : '') + (i.obs ? ' (obs: ' + i.obs + ')' : '') + ' (R$' + valL(i).toFixed(2) + ')').join(' | ');
     const obsPromo = est.desconto > 0 ? ' | 🎉 PROMOÇÃO: ' + (est.promo || 'Promoção') + ' - Desconto R$ ' + est.desconto.toFixed(2) + ' nos produtos (loja arca com o desconto)' : '';
     const compEnt = [e.complemento, e.ref].filter(Boolean).join(' - ');
     const obsEnt = [est.fechado && est.pag ? '💰 Cliente vai pagar: ' + (NOME_PAG[est.pag] || est.pag).replace(/^\S+\s/, '') + (est.pag === 'pix_direto' ? ' (código Pix mandado pelo robô)' : '') : '', est.pag === 'dinheiro' && est.troco ? 'Troco para ' + reais(est.troco) : '', e.porLocalizacao ? '📍 Localização exata do cliente (mandada pelo WhatsApp, mais certa que o endereço): https://maps.google.com/?q=' + e.lat + ',' + e.lng : '', est.receber && est.receber.tel ? '📞 Receber: ' + est.receber.nome + ' – ' + telTxt(est.receber.tel) + ' (ligar pra esse número)' : '', '🤖 Pedido feito pelo atendente do WhatsApp'].filter(Boolean).join(' | ');
@@ -1000,7 +1041,7 @@ module.exports = function instalarAtendente(ctx) {
       bairro_destino: e.bairro || null, nome_cliente: est.nome || 'Cliente WhatsApp', telefone_cliente: tel, cpf_cliente: null,
       cod_pedido: 'WA-' + Date.now().toString().slice(-6), cobrar_cliente: 'sim', valor_pedido: est.produtos, valor_produtos: est.produtos,
       valor_taxa_entrega: est.tele, desconto_promocao: est.desconto || 0, nome_promocao: est.promo || null, distancia: est.km,
-      agendado_para: est.agendado_para || undefined, produtos_ids: (est.carrinho || []).map((i) => i.id),
+      agendado_para: est.agendado_para || undefined, produtos_ids: (est.carrinho || []).map((i) => i.id), produtos_qtd: (est.carrinho || []).reduce((o, i) => { if (i.id) o[i.id] = (o[i.id] || 0) + qtdL(i); return o; }, {}),
       tipo_pagamento: est.fechado ? 'combinar_loja' : est.pag, valor_total: est.tele, valor_motoboy: 0, comissao: 0, obs_coleta: 'Itens: ' + itens + obsPromo,
       obs_entrega_loja: obsEnt, plataforma: 'cardapio', entrega_tipo: 'loja', status: 'pendente', complemento_coleta: null,
       complemento_entrega: compEnt || null, coleta_lat: (est.coordLoja && est.coordLoja.lat) || parseFloat(loja.lat) || null, coleta_lng: (est.coordLoja && est.coordLoja.lng) || parseFloat(loja.lng) || null, entrega_lat: e.lat, entrega_lng: e.lng

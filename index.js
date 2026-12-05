@@ -41,6 +41,7 @@ axios.interceptors.request.use((cfg) => {
 });
 let _avisosLog = null; // registro dos avisos do WhatsApp do sistema (avisos_log.js)
 let _avisoLoja = null; // Avisos pro WhatsApp da loja: pedido novo e lembrete de encomenda (avisos_loja.js)
+let _minimos = null; // Pedido minimo e quantidade minima (minimos.js)
 let _agend = null; // Tempo de preparo e pedidos agendados (agendamento.js)
 
 // Registra um evento de aceite/cancelamento/timeout de motoboy num pedido, para
@@ -1420,6 +1421,7 @@ app.post('/orders', async (req, res) => {
   // Cardapio com a Flash Drop fechada (chave do admin): o servidor marca so_cardapio e responde por aqui
   // Agendamento (encomendas): confere dia/hora e grava agendado_para no pedido (agendamento.js)
   if (_avisoLoja) { try { _avisoLoja.antesDoPost(req, res); } catch (eAv) { console.error('[AVISO_LOJA]', eAv.message); } }
+  if (_minimos && await _minimos.antesDoPost(req, res)) return;
   if (_agend && await _agend.antesDoPost(req, res)) return;
   if (_cf && await _cf.antesDoPost(req, res)) return;
   // Horario de funcionamento: fechado -> nao cria pedido (exceto admin)
@@ -5318,12 +5320,13 @@ _cf = require('./cardapio_fechado')({ app, pool, axios, calcTele: (d) => _freteC
 _cobpix = require('./cobranca_pix')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _msgcli = require('./mensagens_clientes')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _agend = require('./agendamento')({ app, pool, tokenDe: _tokenDe });
+_minimos = require('./minimos')({ app, pool, tokenDe: _tokenDe });
 require('./wpp_sistema')({ app, axios, adminDe: _adminDe });
 _avisosLog = require('./avisos_log')({ app, pool, axios, adminDe: _adminDe });
 require('./robo_admin')({ app, pool, adminDe: _adminDe, estadoFuncionamento, configFuncionamento: _configFuncionamento,
   entrega: require('./robo_entrega')({ pool, axios, geo: () => _atend && _atend.geo, calcTele: (d) => _freteCheioCalculado(d), estadoFuncionamento, configFuncionamento: _configFuncionamento, porta: PORT }) });
 _avisoLoja = require('./avisos_loja')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
-_atend = require('./atendente_whatsapp')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotSecret: _LOJA_BOT_SECRET_ROTA, calcTele: (d) => _freteCheioCalculado(d), disponibilidadePagamento, estadoFuncionamento, configFuncionamento: _configFuncionamento, gerarPix: require('./cobranca_pix').gerarPixCopiaCola, porta: PORT });
+_atend = require('./atendente_whatsapp')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotSecret: _LOJA_BOT_SECRET_ROTA, calcTele: (d) => _freteCheioCalculado(d), disponibilidadePagamento, estadoFuncionamento, configFuncionamento: _configFuncionamento, gerarPix: require('./cobranca_pix').gerarPixCopiaCola, minimos: _minimos, porta: PORT });
 // Testes automatizados (so com FD_TEST=1): acesso aos jobs para simular o tempo
 if (process.env.FD_TEST === '1') global.__fdTest = { autoOffline: checkMotoboyAutoOffline, offlineDiario: checkOfflineDiarioMotoboys, msgDisponivelSecundario: _msgDisponivelSecundario, msgPreparoSecundario: _msgPreparoSecundario, checkLateArrivals, checkAndLaunchOrders, histDisponivel: _histDisponivel, premiacaoRota: _premiacaoRota, rota: () => _rota };
 app.listen(PORT, () => console.log(`FlashDrop backend porta ${PORT}`));
