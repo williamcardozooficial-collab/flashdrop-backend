@@ -23,7 +23,9 @@ module.exports = function instalarRoboAdmin(ctx) {
     const qs = [
       'ALTER TABLE settings ADD COLUMN IF NOT EXISTS robo_admin_ativo BOOLEAN DEFAULT false',
       `CREATE TABLE IF NOT EXISTS robo_admin_sessao (telefone VARCHAR(20) PRIMARY KEY, estado JSONB DEFAULT '{}'::jsonb,
-         pausado_ate BIGINT DEFAULT 0, atualizado_em BIGINT DEFAULT 0)`
+         pausado_ate BIGINT DEFAULT 0, atualizado_em BIGINT DEFAULT 0)`,
+      // Conserto (05/12): o pino do mapa pausava a conversa por engano; libera quem ficou pausado no meio de um pedido
+      `UPDATE robo_admin_sessao SET pausado_ate=0 WHERE pausado_ate > 0 AND COALESCE(estado->>'etapa','') NOT IN ('fim','novo','')`
     ];
     for (const q of qs) { try { await pool.query(q); } catch (e) { console.error('[ROBO_ADMIN] tabela:', e.message); } }
   })();
