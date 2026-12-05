@@ -45,10 +45,10 @@ module.exports = function instalarRoboAdmin(ctx) {
     1: '🛵 *Como pedir um motoboy*\n\nNo painel da loja toque em *+ Novo Pedido*, preencha o nome do cliente e o endereço de entrega e escolha a forma de pagamento. A tele é *calculada na hora* assim que você coloca o endereço. Confirmou, o pedido vai pros motoboys e você acompanha tudo pelo painel.',
     2: '💰 *Saldo e recarga*\n\nAs entregas são pagas com o saldo da loja. Pra recarregar, toque em *💰 Adicionar Saldo*: sai um Pix (QR Code ou copia e cola) e, pagou, o saldo entra sozinho na hora.',
     3: '📋 *Cardápio online*\n\nVocê cadastra seus produtos e manda o link do cardápio pros clientes. Eles montam o pedido sozinhos e ele cai direto no seu painel.',
-    4: '🤖 *Robô atendente no WhatsApp*\n\nConecte o WhatsApp da loja no painel e ligue o atendente: ele responde seus clientes sozinho, mostra o cardápio, monta o pedido com endereço e pagamento, e o pedido cai no painel. Tem teste grátis e depois é só R$ 0,07 por mensagem do robô.',
+    4: '🤖 *Robô atendente no WhatsApp*\n\nConecte o WhatsApp da loja no painel e ligue o atendente: ele responde seus clientes sozinho, mostra o cardápio, monta o pedido com endereço e pagamento, e o pedido cai no painel. Tem teste grátis pra você experimentar.',
     5: '🎯 *Promoções*\n\nNa aba *Promoção* você cria descontos nos produtos (ex: a partir de um valor). O desconto vale no cardápio e no robô do WhatsApp. Não quer mais? É só desativar.',
     6: '📅 *Encomendas e entrega própria*\n\nVocê pode marcar produtos que precisam de agendamento (ex: bolo com 1 dia de antecedência): o cliente escolhe o dia e a hora. E pode entregar com seus próprios motoboys ou mandar pro Flash Drop entregar quando quiser.',
-    7: '✅ *Não tem mensalidade!*\n\nVocê só paga as entregas que pedir. Alguns recursos extras são opcionais e cobrados só quando usados (ex: confirmação no WhatsApp R$ 0,50 por pedido, robô atendente R$ 0,07 por mensagem).'
+    7: '✅ *Não tem mensalidade!*\n\nVocê só paga as entregas que pedir.'
   };
   const MOTO_MENU = '🏍️ *Como funciona pra motoboys* — sobre o que você quer saber?\n\n' +
     n(1) + 'Como pegar um pedido\n' + n(2) + 'Passo a passo da entrega\n' + n(3) + 'Pedido com cobrança (dinheiro/cartão)\n' +
