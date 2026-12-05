@@ -4456,11 +4456,12 @@ async function _freteCheioCalculado(d) {
   } catch (e) {}
   const arr = parseFloat(s.arrancada) || 3, pKm = parseFloat(s.price_per_km) || 1.8, minFee = parseFloat(s.min_fee) || 10;
   const kmLim = parseFloat(s.km_limite_faixa) || 0, pAcima = parseFloat(s.price_per_km_acima) || 0;
+  // Maquina de cartao (Flash Drop entregando): uma arrancada + km de ida e volta (km dobrado); taxas ativas uma vez so
+  if (d.tipo_pagamento === 'cartao_credito' || d.tipo_pagamento === 'cartao_debito') km = km * 2;
   const pEf = (kmLim > 0 && pAcima > 0 && km > kmLim) ? pAcima : pKm;
   let taxa = Math.ceil(Math.max(minFee, arr + km * pEf));
   if (s.taxa_noturna_ativa && parseFloat(s.taxa_noturna) > 0 && _noturnoCardapio(s)) taxa += parseFloat(s.taxa_noturna);
   if (s.taxa_chuva_ativa && parseFloat(s.taxa_chuva) > 0) taxa += parseFloat(s.taxa_chuva);
-  if (d.tipo_pagamento === 'cartao_credito' || d.tipo_pagamento === 'cartao_debito') taxa *= 2; // ida e volta, como no cardapio
   return Math.round(taxa * 100) / 100;
 }
 // Aplica a tele cheia em d (body do POST /orders). Pura o bastante para teste: recebe a tele calculada.
