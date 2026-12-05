@@ -20,6 +20,24 @@ let _cf = null;
 let _cobpix = null; // Premium Cobranca Pix no WhatsApp (cobranca_pix.js)
 let _msgcli = null; // Premium mensagens pros clientes da loja (mensagens_clientes.js)
 let _atend = null; // Premium atendente do cardapio no WhatsApp (atendente_whatsapp.js)
+// Grupo dos motoboys: anota em cada pedido se ele ja foi avisado no grupo principal/secundario
+// (disponivel, em preparo, repost...). O "Pedido Cancelado" so vai pro grupo que ja tinha recebido o pedido.
+pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS grupo1_avisado BOOLEAN DEFAULT false').catch(() => {});
+pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS grupo2_avisado BOOLEAN DEFAULT false')
+  // Pedidos que ja estavam rodando antes desta mudanca: considera avisados (pra nao perder o "cancelado" deles)
+  .then(() => pool.query("UPDATE orders SET grupo1_avisado=true, grupo2_avisado=true WHERE status IN ('em_preparo','pendente','aceito','na_loja','coletado','no_cliente') AND created_at < NOW() AND NOT grupo1_avisado AND created_at > NOW() - INTERVAL '2 days' AND id NOT IN (SELECT id FROM orders WHERE created_at > NOW() - INTERVAL '1 minute')"))
+  .catch(() => {});
+axios.interceptors.request.use((cfg) => {
+  try {
+    if (cfg && /\/api\/send-group-message$/.test(String(cfg.url || ''))) {
+      const d = typeof cfg.data === 'string' ? JSON.parse(cfg.data) : (cfg.data || {});
+      const m = String(d.message || '');
+      const id = (m.match(/Pedido #(\d+)/) || [])[1];
+      if (id && !/Pedido Cancelado/.test(m)) pool.query('UPDATE orders SET ' + (d.grupo === 'secundario' ? 'grupo2_avisado' : 'grupo1_avisado') + '=true WHERE id=$1', [parseInt(id, 10)]).catch(() => {});
+    }
+  } catch (e) {}
+  return cfg;
+});
 let _avisosLog = null; // registro dos avisos do WhatsApp do sistema (avisos_log.js)
 let _avisoLoja = null; // Avisos pro WhatsApp da loja: pedido novo e lembrete de encomenda (avisos_loja.js)
 let _agend = null; // Tempo de preparo e pedidos agendados (agendamento.js)
@@ -1874,7 +1892,7 @@ Motoboy ganha: R$ ${parseFloat(order.valor_motoboy).toFixed(2)}
             }
           }
         }
-      } catch(eEstorno) { console.error('[ESTORNO] Erro ao estornar cancelamento:', eEstorno.message); } if (fields.status === 'cancelado' && fields.cancelado_por === 'loja') { try { const fullOrderRes2 = await pool.query('SELECT * FROM orders WHERE id=$1', [req.params.id]); if (fullOrderRes2.rows.length > 0) { const ord2 = fullOrderRes2.rows[0]; if (ord2.loja_user) { const setRes = await pool.query('SELECT taxa_cancelamento FROM settings WHERE id=1'); const taxaCanc = parseFloat(setRes.rows[0] && setRes.rows[0].taxa_cancelamento) || 0; if (taxaCanc > 0) { await pool.query('UPDATE users SET credit = credit - $1 WHERE username=$2', [taxaCanc, ord2.loja_user]); const lojaEvRes2 = await pool.query('SELECT id FROM users WHERE username=$1', [ord2.loja_user]); if (lojaEvRes2.rows.length > 0) { await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao, order_id) VALUES ($1,$2,$3,$4,$5)', [lojaEvRes2.rows[0].id, 'taxa_cancelamento', taxaCanc, 'Taxa de cancelamento - pedido #' + req.params.id + ' (cobrada pelo uso de dados e recursos do sistema neste cancelamento)', req.params.id]); } } } } } catch(eTaxaCanc) { console.error('[TAXA_CANCELAMENTO] Erro:', eTaxaCanc.message); } } try { const botUrlGC = process.env.BOT_URL; const botSecretGC = process.env.BOT_SECRET; if (botUrlGC && botSecretGC) { const lojaNomeGC = _txtPuro(order.loja_name || order.loja_user); const msgGC = '\u274c Pedido Cancelado!\nPedido #' + order.id + ' - ' + lojaNomeGC + '\nEste pedido foi cancelado. Motoboys nao precisam mais aguardar por ele.'; axios.post(botUrlGC + '/api/send-group-message', { message: msgGC }, { headers: { 'x-bot-secret': botSecretGC } }).catch(e => console.error('[BOT] Erro grupo cancelado:', e.message)); if (_grupo2Permitido(order)) axios.post(botUrlGC + '/api/send-group-message', { message: msgGC, grupo: 'secundario' }, { headers: { 'x-bot-secret': botSecretGC } }).catch(e => console.error('[BOT] Erro grupo2 cancelado:', e.message)); } } catch(eGroupCancel) { console.error('[BOT] Erro geral grupo cancelado:', eGroupCancel.message); }
+      } catch(eEstorno) { console.error('[ESTORNO] Erro ao estornar cancelamento:', eEstorno.message); } if (fields.status === 'cancelado' && fields.cancelado_por === 'loja') { try { const fullOrderRes2 = await pool.query('SELECT * FROM orders WHERE id=$1', [req.params.id]); if (fullOrderRes2.rows.length > 0) { const ord2 = fullOrderRes2.rows[0]; if (ord2.loja_user) { const setRes = await pool.query('SELECT taxa_cancelamento FROM settings WHERE id=1'); const taxaCanc = parseFloat(setRes.rows[0] && setRes.rows[0].taxa_cancelamento) || 0; if (taxaCanc > 0) { await pool.query('UPDATE users SET credit = credit - $1 WHERE username=$2', [taxaCanc, ord2.loja_user]); const lojaEvRes2 = await pool.query('SELECT id FROM users WHERE username=$1', [ord2.loja_user]); if (lojaEvRes2.rows.length > 0) { await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao, order_id) VALUES ($1,$2,$3,$4,$5)', [lojaEvRes2.rows[0].id, 'taxa_cancelamento', taxaCanc, 'Taxa de cancelamento - pedido #' + req.params.id + ' (cobrada pelo uso de dados e recursos do sistema neste cancelamento)', req.params.id]); } } } } } catch(eTaxaCanc) { console.error('[TAXA_CANCELAMENTO] Erro:', eTaxaCanc.message); } } try { const botUrlGC = process.env.BOT_URL; const botSecretGC = process.env.BOT_SECRET; if (botUrlGC && botSecretGC) { const lojaNomeGC = _txtPuro(order.loja_name || order.loja_user); const msgGC = '\u274c Pedido Cancelado!\nPedido #' + order.id + ' - ' + lojaNomeGC + '\nEste pedido foi cancelado. Motoboys nao precisam mais aguardar por ele.'; if (order.grupo1_avisado) axios.post(botUrlGC + '/api/send-group-message', { message: msgGC }, { headers: { 'x-bot-secret': botSecretGC } }).catch(e => console.error('[BOT] Erro grupo cancelado:', e.message)); if (order.grupo2_avisado && _grupo2Permitido(order)) axios.post(botUrlGC + '/api/send-group-message', { message: msgGC, grupo: 'secundario' }, { headers: { 'x-bot-secret': botSecretGC } }).catch(e => console.error('[BOT] Erro grupo2 cancelado:', e.message)); } } catch(eGroupCancel) { console.error('[BOT] Erro geral grupo cancelado:', eGroupCancel.message); }
     }
 
     if (fields.status === 'entregue' && order.motoboy_id) {
