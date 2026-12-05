@@ -27,11 +27,11 @@ module.exports = function instalarRoboEntrega(ctx) {
     } catch (e) { console.error('[ROBO_ENTREGA] tabela:', e.message); }
   })();
 
-  // Loja 001 = loja do próprio Flash Drop (ROBO_LOJA_USER no Railway troca, se precisar)
+  // Loja do próprio Flash Drop (código L000000, "tudo zero") (ROBO_LOJA_USER no Railway troca, se precisar)
   async function loja001() {
     const u = process.env.ROBO_LOJA_USER;
     const r = u ? await pool.query("SELECT * FROM users WHERE role='loja' AND username=$1", [u])
-      : await pool.query("SELECT * FROM users WHERE role='loja' AND custom_id IN ('L000001','001','L001','1') ORDER BY id LIMIT 1");
+      : await pool.query("SELECT * FROM users WHERE role='loja' AND custom_id IN ('L000000','000000','00000','L00000','0') ORDER BY id LIMIT 1");
     return r.rows[0] || null;
   }
 
