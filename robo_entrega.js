@@ -3,7 +3,7 @@
 // Conversa: coleta (nome, celular, rua, número, bairro, pino, casa/apto, referência, cidade) -> entrega (igual)
 // -> quando (agora ou horário) -> resumo com a tele pela ROTA -> Pix (Mercado Pago, mesmo "Adicionar Saldo" da LOJA 001).
 // REGRAS: só Pix; o pedido SÓ é criado depois do Pix aprovado; criado pela loja 001 e lançado na hora (ou no horário marcado);
-// Pix vence em 30 min. Fora de Caxias do Sul: por enquanto chama o atendente (passo 4 = deslocamento).
+// Pix vence em 10 min. Fora de Caxias do Sul: por enquanto chama o atendente (passo 4 = deslocamento).
 module.exports = function instalarRoboEntrega(ctx) {
   const { pool, axios, geo, calcTele, estadoFuncionamento, configFuncionamento, porta } = ctx;
   const urlInterna = 'http://127.0.0.1:' + porta;
@@ -12,7 +12,7 @@ module.exports = function instalarRoboEntrega(ctx) {
   const r2 = (v) => Math.round((parseFloat(v) || 0) * 100) / 100;
   const reais = (v) => 'R$ ' + r2(v).toFixed(2).replace('.', ',');
   const CIDADE = 'Caxias do Sul';
-  const PIX_MIN = 30;
+  const PIX_MIN = 10; // o Pix do robo vence em 10 min
   const dig = (t) => String(t || '').replace(/\D/g, '');
   const telTxt = (t) => { const d = dig(t).replace(/^55(?=\d{10,11}$)/, ''); return d.length === 11 ? '(' + d.slice(0, 2) + ') ' + d.slice(2, 7) + '-' + d.slice(7) : d.length === 10 ? '(' + d.slice(0, 2) + ') ' + d.slice(2, 6) + '-' + d.slice(6) : d; };
   const semAcento = (t) => String(t || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().trim();
@@ -146,7 +146,7 @@ module.exports = function instalarRoboEntrega(ctx) {
     if (!lj) { console.error('[ROBO_ENTREGA] loja 001 não encontrada (ROBO_LOJA_USER ou custom_id L000001)'); diz('😕 Tive um probleminha pra gerar o Pix. Já chamei um atendente!'); return 'pausar'; }
     // Confere de novo o horário (o cliente pode ter demorado no resumo)
     if (est.quando && est.quando.lancar < Date.now()) { est.quando = null; }
-    const r = await axios.post(urlInterna + '/mercadopago/gerar-pix', { valor: est.tele, userId: lj.id, userName: 'Robô WhatsApp – ' + String(est.col.nome || '').slice(0, 30) }, { timeout: 30000, validateStatus: () => true });
+    const r = await axios.post(urlInterna + '/mercadopago/gerar-pix', { valor: est.tele, minutos: PIX_MIN, userId: lj.id, userName: 'Robô WhatsApp – ' + String(est.col.nome || '').slice(0, 30) }, { timeout: 30000, validateStatus: () => true });
     if (r.status >= 300 || !r.data || !r.data.pix_code) { console.error('[ROBO_ENTREGA] Pix:', r.data && r.data.error); diz('😕 Não consegui gerar o Pix agora. Já chamei um atendente!'); return 'pausar'; }
     const dados = { col: est.col, ent: est.ent, km: est.km, desloc: est.desloc || 0, pedagio: est.pedagio || 0, tele: est.tele, quando: est.quando, loja_id: lj.id };
     await pool.query('INSERT INTO robo_admin_entregas (telefone, dados, valor, payment_id) VALUES ($1,$2,$3,$4)', [tel, JSON.stringify(dados), est.tele, String(r.data.payment_id)]);
@@ -355,11 +355,11 @@ module.exports = function instalarRoboEntrega(ctx) {
           continue;
         }
         const idadeMin = (Date.now() - new Date(row.criado_em).getTime()) / 60000;
-        if (idadeMin > PIX_MIN + 2) {
+        if (idadeMin > PIX_MIN + 0.5) {
           const up = await pool.query("UPDATE robo_admin_entregas SET status='expirado', atualizado_em=NOW() WHERE id=$1 AND status='aguardando_pix' RETURNING id", [row.id]);
           if (up.rows.length) {
             await pool.query("UPDATE robo_admin_sessao SET estado='{\"etapa\":\"fim\"}'::jsonb, atualizado_em=$2 WHERE telefone=$1", [row.telefone, Date.now()]).catch(() => {});
-            await avisar(row.telefone, '⏰ O Pix venceu e a entrega foi cancelada. Se ainda quiser, é só mandar *oi* de novo 😉');
+            await avisar(row.telefone, '⏰ O Pix venceu (passaram os ' + PIX_MIN + ' minutos) e o pedido foi cancelado. Se ainda quiser a entrega, é só mandar *oi* de novo 😉');
           }
         }
       }

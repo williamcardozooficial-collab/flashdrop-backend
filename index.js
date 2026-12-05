@@ -3730,7 +3730,8 @@ app.post('/mercadopago/gerar-pix', async (req, res) => {
       },
       notification_url: 'https://flashdrop-backend-production.up.railway.app/mercadopago/webhook',
       metadata: { user_id: userId, tipo: 'recarga_saldo' },
-      date_of_expiration: new Date(Date.now() + 30 * 60 * 1000).toISOString()
+      // 30 min no Adicionar Saldo; o robo do WhatsApp manda minutos=10
+      date_of_expiration: new Date(Date.now() + Math.min(30, Math.max(5, parseInt((req.body || {}).minutos, 10) || 30)) * 60 * 1000).toISOString()
     };
 
     const mpRes = await axios.post('https://api.mercadopago.com/v1/payments', payload, {
