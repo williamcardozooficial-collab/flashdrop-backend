@@ -316,6 +316,8 @@ module.exports = function instalarRoboEntrega(ctx) {
         (!ehCaxias(col.cidade) || !ehCaxias(ent.cidade) ? ' | 🛣️ ' + (col.cidade || CIDADE) + ' -> ' + (ent.cidade || CIDADE) : ''),
       endereco_entrega: [ent.rua, ent.numero, ent.bairro, ent.cidade].filter(Boolean).join(', '), bairro_destino: ent.bairro || null,
       complemento_entrega: ent.compl || null, obs_entrega_loja: null,
+      // telefone_coleta: quem entrega o pacote recebe 'motoboy a caminho' e 'motoboy chegou na coleta' (igual entrega avulsa)
+      telefone_coleta: col.tel,
       nome_cliente: ent.nome, telefone_cliente: ent.tel, cod_pedido: 'WA-' + row.id,
       cobrar_cliente: 'nao', valor_pedido: 0, tipo_pagamento: 'pix', valor_total: tele, valor_motoboy: r2(tele - comm), comissao: comm,
       distancia: r2((d.km || 0) + (d.desloc || 0)), previsao: '', plataforma: 'telegram', launch_at: lancar,
