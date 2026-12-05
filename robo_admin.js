@@ -1,7 +1,8 @@
 'use strict';
 // ===== ROBÔ ATENDENTE DO ADMIN (WhatsApp do sistema) =====
 // O robô do sistema (flashdrop-whatsapp-bot) repassa aqui as mensagens privadas que recebe e manda as respostas.
-// Só funciona com o robô LIGADO no painel admin e com o Flash Drop ABERTO. Fora disso não responde ninguém.
+// Só funciona com o robô LIGADO no painel admin e dentro do HORÁRIO DO ROBÔ (configurado no admin; padrão 08:00-23:59).
+// As entregas seguem o horário do Flash Drop (com feriados): fechado, o robô avisa e deixa agendar.
 // "#" ou a opção do atendente: o robô para de responder aquela pessoa (o William vê pelas notificações do celular).
 // Se o William responder pelo celular, o robô para naquela conversa por 30 min.
 // CANCELAR / SAIR só encerra a conversa de agora (nada fica gravado).
@@ -23,6 +24,7 @@ module.exports = function instalarRoboAdmin(ctx) {
   const pronto = (async () => {
     const qs = [
       'ALTER TABLE settings ADD COLUMN IF NOT EXISTS robo_admin_ativo BOOLEAN DEFAULT false',
+      'ALTER TABLE settings ADD COLUMN IF NOT EXISTS robo_admin_horario JSONB',
       `CREATE TABLE IF NOT EXISTS robo_admin_sessao (telefone VARCHAR(20) PRIMARY KEY, estado JSONB DEFAULT '{}'::jsonb,
          pausado_ate BIGINT DEFAULT 0, atualizado_em BIGINT DEFAULT 0)`,
       // Conserto (05/12): o pino do mapa pausava a conversa por engano; libera quem ficou pausado no meio de um pedido
@@ -79,7 +81,11 @@ module.exports = function instalarRoboAdmin(ctx) {
       case 'menu':
         if (x === 1) {
           if (!entrega) { diz('📦 Já chamei um atendente pra montar sua entrega 😉'); return { out, pausar: true }; }
-          est.modo = 'entrega'; diz(entrega.inicio(est)); return { out };
+          est.modo = 'entrega';
+          // Flash Drop fechado agora (fora do horario ou feriado): avisa e deixa agendar
+          const f = estadoFD();
+          if (f && f.aberto_agora === false) diz('🛵 As entregas funcionam só no horário do Flash Drop.\n' + (f.mensagem || 'Estamos fechados agora.') + '\n\nVocê pode montar a entrega agora e *agendar* pra um horário em que estivermos abertos 😉');
+          diz(entrega.inicio(est)); return { out };
         }
         if (x === 2) { diz('🏪 Cadastre sua loja aqui:\n' + LINK_LOJA + '\n\nDepois do cadastro a gente aprova e você já pode pedir motoboys pelo painel.' + RODAPE); est.etapa = 'fim'; return { out }; }
         if (x === 3) { diz('🏍️ Faça seu cadastro de motoboy aqui:\n' + LINK_MOTOBOY + '\n\nAssim que for aprovado, é só abrir o app e começar a pegar entregas.' + RODAPE); est.etapa = 'fim'; return { out }; }
@@ -102,9 +108,43 @@ module.exports = function instalarRoboAdmin(ctx) {
   async function roboLigado() {
     try { const r = await pool.query('SELECT robo_admin_ativo FROM settings WHERE id=1'); return !!(r.rows[0] || {}).robo_admin_ativo; } catch (e) { return false; }
   }
-  async function fdAberto() {
-    try { const f = estadoFuncionamento(await configFuncionamento(), Date.now()); return !(f && f.aberto_agora === false); } catch (e) { return false; }
+  // ---------- horario do robo (separado do horario das entregas) ----------
+  // { todos: true, ini, fim } = mesmo horario todo dia; ou todos:false e dias { '0'..'6': { off, ini, fim } } (0 = domingo)
+  const HORARIO_PADRAO = { todos: true, ini: '08:00', fim: '23:59', dias: {} };
+  const minHH = (x) => { const m = /^(\d{1,2}):(\d{2})$/.exec(String(x || '')); if (!m) return null; const v = (+m[1]) * 60 + (+m[2]); return v >= 0 && v <= 1440 ? v : null; };
+  function limparHorario(h) {
+    h = h && typeof h === 'object' ? h : {};
+    const ok = (x, pad) => (minHH(x) !== null ? String(x).padStart(5, '0') : pad);
+    const out = { todos: h.todos !== false, ini: ok(h.ini, '08:00'), fim: ok(h.fim, '23:59'), dias: {} };
+    for (let d = 0; d < 7; d++) { const x = (h.dias || {})[d] || (h.dias || {})[String(d)] || {}; out.dias[d] = { off: !!x.off, ini: ok(x.ini, out.ini), fim: ok(x.fim, out.fim) }; }
+    return out;
   }
+  let _hCache = null, _hEm = 0;
+  async function horarioRobo() {
+    if (_hCache && Date.now() - _hEm < 30000) return _hCache;
+    try { const r = await pool.query('SELECT robo_admin_horario FROM settings WHERE id=1'); _hCache = limparHorario((r.rows[0] || {}).robo_admin_horario || HORARIO_PADRAO); }
+    catch (e) { _hCache = limparHorario(HORARIO_PADRAO); }
+    _hEm = Date.now(); return _hCache;
+  }
+  function relogioSP(ms) { const d = new Date(ms - 3 * 3600000); return { dia: d.getUTCDay(), min: d.getUTCHours() * 60 + d.getUTCMinutes() }; }
+  function dentro(ini, fim, min) { const a = minHH(ini), b = minHH(fim); if (a === null || b === null || a === b) return false; return b > a ? (min >= a && min < b) : (min >= a || min < b); }
+  async function roboNoHorario(ms) {
+    const h = await horarioRobo(); const sp = relogioSP(ms || Date.now());
+    if (h.todos) return dentro(h.ini, h.fim === '23:59' ? '24:00' : h.fim, sp.min);
+    const d = h.dias[sp.dia]; if (!d || d.off) return false;
+    return dentro(d.ini, d.fim === '23:59' ? '24:00' : d.fim, sp.min);
+  }
+  let _fdCache = null;
+  function estadoFD() { return _fdCache; }
+  async function fdAberto() {
+    try { _fdCache = estadoFuncionamento(await configFuncionamento(), Date.now()); } catch (e) { _fdCache = null; }
+    return !(_fdCache && _fdCache.aberto_agora === false);
+  }
+  // O robo do WhatsApp do sistema pergunta se precisa ficar acordado (sem segredo: so diz sim/nao)
+  app.get('/robo-admin/acordado', async (req, res) => {
+    try { await pronto; const fd = await fdAberto(); const robo = (await roboLigado()) && (await roboNoHorario()); res.json({ acordado: fd || robo, fd_aberto: fd, robo_no_horario: robo }); }
+    catch (e) { res.json({ acordado: true }); }
+  });
 
   // Chamado pelo robô do sistema a cada mensagem privada (já filtrada: sem grupo, sem status, sem aviso do WhatsApp)
   app.post('/robo-admin/mensagem', async (req, res) => {
@@ -118,7 +158,8 @@ module.exports = function instalarRoboAdmin(ctx) {
         await pool.query('INSERT INTO robo_admin_sessao (telefone, pausado_ate, atualizado_em) VALUES ($1,$2,$3) ON CONFLICT (telefone) DO UPDATE SET pausado_ate=GREATEST(robo_admin_sessao.pausado_ate, EXCLUDED.pausado_ate), atualizado_em=EXCLUDED.atualizado_em', [tel, agora + PAUSA_RESPOSTA_MS, agora]);
         return res.json({ respostas: [] });
       }
-      if (!(await roboLigado()) || !(await fdAberto())) return res.json({ respostas: [] });
+      await fdAberto(); // atualiza o estado do Flash Drop (pra avisar o horario das entregas)
+      if (!(await roboLigado()) || !(await roboNoHorario(agora))) return res.json({ respostas: [] });
       const s = (await pool.query('SELECT * FROM robo_admin_sessao WHERE telefone=$1', [tel])).rows[0];
       if (s && (parseInt(s.pausado_ate, 10) || 0) > agora) return res.json({ respostas: [] });
       let est = (s && s.estado) || {};
@@ -182,14 +223,16 @@ module.exports = function instalarRoboAdmin(ctx) {
   app.get('/admin/robo-admin', async (req, res) => {
     if (adminDe(req).erro) return res.status(401).json({ error: 'Faça login de novo como admin.' });
     await pronto; let lj = null; try { lj = entrega ? await entrega.loja001() : null; } catch (e) {}
-    res.json({ ativo: await roboLigado(), fd_aberto: await fdAberto(), loja001: lj ? { nome: lj.name, usuario: lj.username, codigo: lj.custom_id } : null });
+    res.json({ ativo: await roboLigado(), fd_aberto: await fdAberto(), no_horario: await roboNoHorario(), horario: await horarioRobo(), loja001: lj ? { nome: lj.name, usuario: lj.username, codigo: lj.custom_id } : null });
   });
   app.post('/admin/robo-admin', async (req, res) => {
     if (adminDe(req).erro) return res.status(401).json({ error: 'Faça login de novo como admin.' });
     await pronto;
-    await pool.query('UPDATE settings SET robo_admin_ativo=$1 WHERE id=1', [!!(req.body || {}).ativo]);
-    res.json({ ativo: await roboLigado(), fd_aberto: await fdAberto() });
+    const b = req.body || {};
+    if (typeof b.ativo === 'boolean') await pool.query('UPDATE settings SET robo_admin_ativo=$1 WHERE id=1', [b.ativo]);
+    if (b.horario) { await pool.query('UPDATE settings SET robo_admin_horario=$1 WHERE id=1', [JSON.stringify(limparHorario(b.horario))]); _hCache = null; }
+    res.json({ ativo: await roboLigado(), fd_aberto: await fdAberto(), no_horario: await roboNoHorario(), horario: await horarioRobo() });
   });
 
-  return { passo, MENU, pronto };
+  return { passo, MENU, pronto, roboNoHorario, limparHorario };
 };
