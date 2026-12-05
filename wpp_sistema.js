@@ -42,6 +42,13 @@ module.exports = function instalarWppSistema(ctx) {
   app.post('/admin/wpp-sistema/desconectar', h(async (req, res) => {
     const r = await axios.post(url() + '/api/logout', {}, hdr()); res.json(r.data);
   }));
+  app.get('/admin/wpp-sistema/limpeza', h(async (req, res) => {
+    const r = await axios.get(url() + '/api/limpeza', hdr()); res.json(r.data);
+  }));
+  app.post('/admin/wpp-sistema/limpeza', h(async (req, res) => {
+    const b = req.body || {};
+    const r = await axios.post(url() + '/api/limpeza', { ativo: b.ativo, dias: b.dias, agora: !!b.agora }, Object.assign(hdr(), { timeout: 600000 })); res.json(r.data);
+  }));
   app.post('/admin/wpp-sistema/modo-teste', h(async (req, res) => {
     const r = await axios.post(url() + '/api/groups-mute', { muted: !!(req.body || {}).muted }, hdr()); res.json(r.data);
   }));
