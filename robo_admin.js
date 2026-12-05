@@ -12,6 +12,7 @@ module.exports = function instalarRoboAdmin(ctx) {
   const PAUSA_ATENDENTE_MS = 2 * 3600000;     // chamou atendente: robo fica quieto por 2h (o William assume)
   const PAUSA_RESPOSTA_MS = 30 * 60000;       // William respondeu pelo celular: 30 min
   const EXPIRA_MS = 60 * 60000;               // conversa parada por 1h volta pro comeco
+  const INATIVO_MS = 10 * 60000;              // parou de responder no meio: encerra e avisa
   const SITE = 'https://flashdrop-frontend-six.vercel.app';
   const LINK_LOJA = SITE + '/register.html?tipo=loja';
   const LINK_MOTOBOY = SITE + '/register.html?tipo=motoboy';
@@ -161,6 +162,21 @@ module.exports = function instalarRoboAdmin(ctx) {
       res.json({ respostas: r.out });
     } catch (e) { console.error('[ROBO_ADMIN] erro:', e.message); res.json({ respostas: [] }); }
   });
+
+  // ---------- inatividade: 10 min sem responder no meio da conversa -> encerra e avisa ----------
+  // Nao encerra no menu, depois de terminar, com atendente (pausado) nem esperando o Pix (ele vence sozinho e avisa).
+  async function encerrarInativos() {
+    if (!entrega || !entrega.avisar || !(await roboLigado())) return;
+    const agora = Date.now();
+    const r = await pool.query(`SELECT telefone, atualizado_em FROM robo_admin_sessao WHERE atualizado_em < $1 AND atualizado_em > $2
+      AND COALESCE(pausado_ate,0) = 0 AND COALESCE(estado->>'etapa','') NOT IN ('', 'novo', 'menu', 'fim', 'pix') LIMIT 30`, [agora - INATIVO_MS, agora - EXPIRA_MS]);
+    for (const x of r.rows) {
+      const up = await pool.query(`UPDATE robo_admin_sessao SET estado='{"etapa":"fim"}'::jsonb WHERE telefone=$1 AND atualizado_em=$2 AND COALESCE(pausado_ate,0)=0 RETURNING telefone`, [x.telefone, x.atualizado_em]);
+      if (up.rows.length) await entrega.avisar(x.telefone, '⏱️ Você ficou 10 minutos sem responder e nossa conversa foi encerrada. Quando quiser, é só mandar um *oi* 😉');
+    }
+  }
+  if (process.env.FD_TEST !== '1') setInterval(() => { pronto.then(encerrarInativos).catch((e) => console.error('[ROBO_ADMIN] inatividade:', e.message)); }, 60 * 1000).unref();
+  app.locals._roboAdminInativos = encerrarInativos;
 
   // ---------- painel admin: liga / desliga ----------
   app.get('/admin/robo-admin', async (req, res) => {

@@ -13,6 +13,7 @@ const DIAS_TESTE = 7;
 const TETO_SEM_PEDIDO = 40;
 const PAUSA_MS = 30 * 60 * 1000;
 const EXPIRA_MS = 30 * 60 * 1000;
+const INATIVO_MS = 10 * 60 * 1000; // cliente parado no meio do pedido: encerra e avisa
 const TIPO_EVENTO = 'premium_atendente_whatsapp';
 const LINK_CARDAPIO = 'https://flashdrop-frontend-six.vercel.app/cardapio/';
 const UA = { 'User-Agent': 'FlashDropDelivery/1.0 (atendente whatsapp)' };
@@ -554,6 +555,24 @@ module.exports = function instalarAtendente(ctx) {
     } catch (e) {}
   }, 5 * 60 * 1000).unref();
 
+  // Inatividade: cliente parou de responder no meio do pedido por 10 min -> encerra e avisa (essa mensagem nao e cobrada)
+  async function encerrarInativos() {
+    if (!ctx.lojaBotUrl) return;
+    const agora = Date.now();
+    const r = await pool.query(`SELECT s.loja_id, s.telefone, s.atualizado_em, s.estado, u.username FROM atend_sessao s JOIN users u ON u.id=s.loja_id
+      WHERE s.atualizado_em < $1 AND s.atualizado_em > $2 AND COALESCE(s.pausado_ate,0) = 0 AND u.atend_ativo = true AND u.loja_online = true
+        AND COALESCE(s.estado->>'etapa','') NOT IN ('', 'novo', 'menu', 'fim') LIMIT 30`, [agora - INATIVO_MS, agora - EXPIRA_MS]);
+    for (const x of r.rows) {
+      const est = x.estado || {};
+      const up = await pool.query('UPDATE atend_sessao SET estado=$4, cobradas=0 WHERE loja_id=$1 AND telefone=$2 AND atualizado_em=$3 AND COALESCE(pausado_ate,0)=0 RETURNING telefone', [x.loja_id, x.telefone, x.atualizado_em, JSON.stringify({ etapa: 'fim', nome: est.nome || null })]);
+      if (!up.rows.length) continue;
+      try { await axios.post(ctx.lojaBotUrl + '/api/send-message', { lojaId: String(x.username), phone: x.telefone, message: '⏱️ Você ficou 10 minutos sem responder e nossa conversa foi encerrada. Quando quiser, é só mandar um *oi* 😉' }, { headers: { 'x-bot-secret': lojaBotSecret }, timeout: 30000 }); }
+      catch (e) { console.error('[ATENDENTE] inatividade ' + x.telefone + ':', e.message); }
+      await fecharAtendimento(x.loja_id, x.telefone, null);
+    }
+  }
+  if (process.env.FD_TEST !== '1') setInterval(() => { pronto.then(encerrarInativos).catch((e) => console.error('[ATENDENTE] inatividade:', e.message)); }, 60 * 1000).unref();
+
   function nums(texto) { return (String(texto).match(/\d+/g) || []).map((x) => parseInt(x, 10)); }
   function umNum(texto) { const t = String(texto).trim(); return /^\d{1,2}$/.test(t) ? parseInt(t, 10) : null; }
 
@@ -1088,5 +1107,5 @@ module.exports = function instalarAtendente(ctx) {
     } catch (e) { console.error('[ATENDENTE] cobrança Pix pedido #' + pedidoId + ':', e.message); }
   }
 
-  return { processar, PRECO_MSG, fecharAtendimento, geo: { geocodificar, reverso, bairrosDaRua, kmRota, kmGoogle } };
+  return { processar, PRECO_MSG, fecharAtendimento, encerrarInativos, geo: { geocodificar, reverso, bairrosDaRua, kmRota, kmGoogle } };
 };

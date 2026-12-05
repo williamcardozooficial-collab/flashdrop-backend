@@ -403,5 +403,5 @@ module.exports = function instalarRoboEntrega(ctx) {
   }
   if (process.env.FD_TEST !== '1') setInterval(verificar, 20000);
 
-  return { inicio, passo, verificar, pronto, loja001, criarPedido };
+  return { inicio, passo, verificar, pronto, loja001, criarPedido, avisar };
 };
