@@ -137,9 +137,25 @@ module.exports = function instalarRoboAdmin(ctx) {
         // Pix ainda não pago: cancela também (se pagar depois, não vira pedido)
         await pool.query("UPDATE robo_admin_entregas SET status='cancelado', atualizado_em=NOW() WHERE telefone=$1 AND status='aguardando_pix'", [tel]).catch(() => {});
       }
+      else if (/^\s*\*?\s*voltar?\s*\*?\s*[.!]*\s*$/i.test(txt) && est.etapa !== 'novo') {
+        // VOLTAR: volta pra pergunta anterior (repete a mensagem dela). Depois do Pix gerado não volta.
+        const h = Array.isArray(est.hist) ? est.hist : [];
+        if (est.etapa === 'pix') r = { out: [{ texto: '⏳ O Pix já foi gerado. Pra desistir, envie *CANCELAR*.' }] };
+        else if (h.length >= 2) { h.pop(); const ant = h[h.length - 1]; est = Object.assign(JSON.parse(ant.e), { hist: h }); r = { out: ant.out }; }
+        else if (h.length === 1) r = { out: h[0].out };
+        else { est = { etapa: 'menu' }; r = { out: [{ texto: MENU }] }; }
+        est._voltou = true;
+      }
       else r = await passo(est, txt, { lat: b.lat, lng: b.lng }, tel);
       const pausa = r.pausar ? agora + PAUSA_ATENDENTE_MS : 0;
       if (r.pausar) est = { etapa: 'fim' };
+      // Guarda cada pergunta feita (pra poder VOLTAR). Sem imagem do QR; no máximo as 20 últimas.
+      if (est._voltou) delete est._voltou;
+      else if (!r.pausar && ['fim', 'novo', 'pix'].indexOf(est.etapa) === -1 && r.out && r.out.length) {
+        const h = Array.isArray(est.hist) ? est.hist : []; const sem = Object.assign({}, est); delete sem.hist;
+        h.push({ e: JSON.stringify(sem), out: r.out.filter((o) => !o.imagem) });
+        est.hist = h.slice(-20);
+      }
       await pool.query(`INSERT INTO robo_admin_sessao (telefone, estado, pausado_ate, atualizado_em) VALUES ($1,$2,$3,$4)
         ON CONFLICT (telefone) DO UPDATE SET estado=EXCLUDED.estado, pausado_ate=EXCLUDED.pausado_ate, atualizado_em=EXCLUDED.atualizado_em`, [tel, JSON.stringify(est), pausa, agora]);
       res.json({ respostas: r.out });

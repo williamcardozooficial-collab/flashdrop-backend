@@ -476,9 +476,24 @@ module.exports = function instalarAtendente(ctx) {
     if (/^\s*\*?\s*(cancelar|cancela)\s*\*?\s*[.!]*\s*$/i.test(msg.texto) && ETAPAS_FORA.indexOf(est.etapa) === -1) {
       saida.push({ texto: TXT_CANCELADO }); est = { etapa: 'fim', nome: est.nome || null };
     } else
+    if (/^\s*\*?\s*voltar?\s*\*?\s*[.!]*\s*$/i.test(msg.texto) && ['novo', 'fim'].indexOf(est.etapa) === -1) {
+      // VOLTAR: volta pra pergunta anterior (repete a mensagem dela)
+      const h = Array.isArray(est.hist) ? est.hist : [];
+      if (h.length >= 2) { h.pop(); const ant = h[h.length - 1]; est = Object.assign(JSON.parse(ant.e), { hist: h }); ant.out.forEach((o) => saida.push(o)); }
+      else if (h.length === 1) h[0].out.forEach((o) => saida.push(o));
+      else saida.push({ texto: '↩️ Não tem pergunta anterior pra voltar.' });
+      est._voltou = true;
+    } else
     try { await passo(loja, tel, est, msg, saida, (m) => { pausar = m; }); }
     catch (e) { console.error('[ATENDENTE] passo:', e.message); saida.length = 0; saida.push({ texto: 'Ops, tive um probleminha aqui 😕 Vou chamar um atendente da loja pra te ajudar.' }); pausar = 'erro'; }
     if (est.chamarAtendente) { delete est.chamarAtendente; if (!pausar) pausar = 'atendente'; }
+    // Guarda cada pergunta feita (pra poder VOLTAR). Sem QR/imagem; no maximo as 20 ultimas.
+    if (est._voltou) delete est._voltou;
+    else if (!pausar && est.etapa !== 'fim' && est.etapa !== 'novo' && saida.length) {
+      const h = Array.isArray(est.hist) ? est.hist : []; const sem = Object.assign({}, est); delete sem.hist;
+      h.push({ e: JSON.stringify(sem), out: saida.filter((o) => !o.qr).map((o) => Object.assign({}, o)) });
+      est.hist = h.slice(-20);
+    }
     if (!pausar && est.etapa !== 'fim' && saida.length) {
       let k = saida.length - 1; while (k >= 0 && (saida[k].qr || saida[k].loc)) k--;
       if (k >= 0 && !/falar com um atendente a qualquer momento/.test(saida[k].texto)) saida[k].texto += '\n\n🙋 _Pra falar com um atendente a qualquer momento, envie_ *#*';
