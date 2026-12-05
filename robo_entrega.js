@@ -29,11 +29,11 @@ module.exports = function instalarRoboEntrega(ctx) {
     } catch (e) { console.error('[ROBO_ENTREGA] tabela:', e.message); }
   })();
 
-  // Loja do próprio Flash Drop (código L000000, "tudo zero") (ROBO_LOJA_USER no Railway troca, se precisar)
+  // Loja do próprio Flash Drop (código L000001) (ROBO_LOJA_USER no Railway troca, se precisar)
   async function loja001() {
     const u = process.env.ROBO_LOJA_USER;
     const r = u ? await pool.query("SELECT * FROM users WHERE role='loja' AND username=$1", [u])
-      : await pool.query("SELECT * FROM users WHERE role='loja' AND custom_id IN ('L000000','000000','00000','L00000','0') ORDER BY id LIMIT 1");
+      : await pool.query("SELECT * FROM users WHERE role='loja' AND custom_id IN ('L000001','000001','00001','L00001','001') ORDER BY id LIMIT 1");
     return r.rows[0] || null;
   }
 
@@ -143,7 +143,7 @@ module.exports = function instalarRoboEntrega(ctx) {
   }
   async function gerarPix(est, tel, diz) {
     const lj = await loja001();
-    if (!lj) { console.error('[ROBO_ENTREGA] loja 001 não encontrada (ROBO_LOJA_USER ou custom_id L000000)'); diz('😕 Tive um probleminha pra gerar o Pix. Já chamei um atendente!'); return 'pausar'; }
+    if (!lj) { console.error('[ROBO_ENTREGA] loja 001 não encontrada (ROBO_LOJA_USER ou custom_id L000001)'); diz('😕 Tive um probleminha pra gerar o Pix. Já chamei um atendente!'); return 'pausar'; }
     // Confere de novo o horário (o cliente pode ter demorado no resumo)
     if (est.quando && est.quando.lancar < Date.now()) { est.quando = null; }
     const r = await axios.post(urlInterna + '/mercadopago/gerar-pix', { valor: est.tele, userId: lj.id, userName: 'Robô WhatsApp – ' + String(est.col.nome || '').slice(0, 30) }, { timeout: 30000, validateStatus: () => true });
