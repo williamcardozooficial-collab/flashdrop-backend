@@ -721,13 +721,20 @@ module.exports = function instalarAtendente(ctx) {
         if (!mo) { diz('Não entendi o mês 😅 Responda o número (ex: *12*) ou o nome (ex: *dezembro*)'); return; }
         const r = diaAgendavel(loja, est, est.agDia, mo);
         if (r.erro) { est.etapa = 'ag_dia'; diz(r.erro + '\n\nPra qual *dia* então? Escreva só o dia, ex: *15*'); return; }
-        est.agData = r.data; est.agSlots = r.slots; est.etapa = 'ag_hora';
-        diz('🕐 *Qual horário* no dia ' + r.texto + '?\n' + r.slots.map((h, i) => n(i + 1) + h).join('\n')); return;
+        est.agData = r.data; est.agSlots = r.slots; est.agFaixas = r.faixas; est.etapa = 'ag_hora';
+        diz(msgAgHora(r.texto, r.faixas)); return;
       }
       case 'ag_hora': {
-        const sl = est.agSlots || []; const h = x && sl[x - 1];
-        if (!h) { naoEntendi(); diz('🕐 *Qual horário?*\n' + sl.map((hh, i) => n(i + 1) + hh).join('\n')); return; }
-        const p = est.agData.split('-').map((v) => parseInt(v, 10)); const hm = h.split(':').map((v) => parseInt(v, 10));
+        // Cliente escreve a hora: "15", "15h", "15:30", "15h30"
+        const mh = String(t).toLowerCase().match(/(\d{1,2})\s*(?:h|:|horas?)?\s*(\d{2})?/);
+        const hh = mh ? parseInt(mh[1], 10) : NaN, mm = mh && mh[2] ? parseInt(mh[2], 10) : 0;
+        if (!(hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59)) { diz('Escreva a *hora*, ex: *15h* ou *15:30*'); return; }
+        const h = String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+        const p = est.agData.split('-').map((v) => parseInt(v, 10)); const hm = [hh, mm];
+        const quando = Date.UTC(p[0], p[1] - 1, p[2], hh + 3, mm);
+        const dentro = (est.agFaixas || []).some((f) => h >= f[0] && h <= f[1]);
+        if (!dentro) { diz('😕 A loja não entrega às ' + h + ' nesse dia. ' + faixasTxt(est.agFaixas) + '\nQual horário?'); return; }
+        if (quando < Date.now() + (est.agPrazo || 0) * 60000) { diz('😕 ' + h + ' é cedo demais: a loja precisa de ' + txtPrazo(est.agPrazo || 0) + ' pra preparar. O primeiro horário possível nesse dia é ' + (est.agSlots || [])[0] + '.\nQual horário?'); return; }
         est.agendado_para = Date.UTC(p[0], p[1] - 1, p[2], hm[0] + 3, hm[1]); est.agFeito = true;
         diz('📅 Anotado: entrega ' + fmtAg(est.agendado_para) + '!');
         return iniciarEndereco(loja, tel, est, diz);
@@ -829,11 +836,15 @@ module.exports = function instalarAtendente(ctx) {
     const minimo = Date.now() + (est.agPrazo || 0) * 60000;
     const sl = slotsDia(sch, y, mo, d, minimo);
     const texto = DSEM[dt.getUTCDay()] + ' ' + String(d).padStart(2, '0') + '/' + String(mo).padStart(2, '0');
-    if (sl.length) return { data: y + '-' + String(mo).padStart(2, '0') + '-' + String(d).padStart(2, '0'), slots: sl, texto };
+    const dow = dt.getUTCDay();
+    const faixas = (sch[dow] || []).filter((x) => x && x.abertura && x.fechamento).map((x) => [x.abertura, x.abertura < x.fechamento ? x.fechamento : '23:59']);
+    if (sl.length) return { data: y + '-' + String(mo).padStart(2, '0') + '-' + String(d).padStart(2, '0'), slots: sl, faixas, texto };
     if (!slotsDia(sch, y, mo, d, 0).length) return { erro: '😕 A loja não entrega na ' + texto + '.' };
     for (let i = 0; i <= 60; i++) { const x = new Date(Date.UTC(hoje.getUTCFullYear(), hoje.getUTCMonth(), hoje.getUTCDate() + i)); if (slotsDia(sch, x.getUTCFullYear(), x.getUTCMonth() + 1, x.getUTCDate(), minimo).length) return { erro: '😕 A ' + texto + ' é cedo demais: a loja precisa de ' + txtPrazo(est.agPrazo || 0) + ' pra preparar. A primeira data possível é ' + DSEM[x.getUTCDay()] + ' ' + String(x.getUTCDate()).padStart(2, '0') + '/' + String(x.getUTCMonth() + 1).padStart(2, '0') + '.' }; }
     return { erro: '😕 Não tem horário disponível nessa data.' };
   }
+  const faixasTxt = (fx) => 'A loja entrega ' + (fx || []).map((f) => 'das ' + f[0] + ' às ' + f[1]).join(' e ') + '.';
+  const msgAgHora = (texto, fx) => '🕐 *Qual horário* no dia ' + texto + '?\n' + faixasTxt(fx) + '\nEscreva a hora, ex: *' + ((fx && fx[0] && fx[0][0]) || '15:00').replace(':00', 'h') + '* ou *' + ((fx && fx[0] && fx[0][0]) || '15:00').replace(':00', ':30') + '*';
   const msgTelConf = (tel) => '📞 Quando chegar, o motoboy vai ligar no *' + telTxt(tel) + '*. Está certo?\n' + n(1) + 'Sim, esse número\n' + n(2) + 'Outro número (o pedido é pra outra pessoa)';
   const msgNumeroLoc = (est) => '👍 Certo! Qual o *número* da casa/prédio?' + (est.end.numero ? ' (responda 0️⃣ se é ' + est.end.numero + ')' : '');
   async function usarLocalizacao(est, lat, lng, diz) {
