@@ -231,7 +231,7 @@ module.exports = function instalarRotaIfood(ctx) {
       if (url && sec) {
         const nomeRota = loja + ' (rota com ' + n + ' entregas)';
         const msgG = '🛵 Pedido Disponível!\n📦 Pedido #' + p1.id + ' — ' + nomeRota + '\n📍 Coleta: ' + ctx.bairroColeta(p1) + '\n' + linhas + ctx.linhasKmGanho(km, ganho);
-        axios.post(url + '/api/send-group-message', { message: msgG, mentionAll: true }, { headers: { 'x-bot-secret': sec } }).catch((e) => console.error('[ROTA] grupo:', e.message));
+        axios.post(url + '/api/send-group-message', { message: msgG, mentionAll: process.env.GRUPO_MARCAR_TODOS === '1' }, { headers: { 'x-bot-secret': sec } }).catch((e) => console.error('[ROTA] grupo:', e.message));
         // secundario: Km total da rota; rota com 2+ entregas vai sem a linha R$ (mesma regra de grupo do pedido normal)
         if (ctx.grupo2Permitido && !ctx.grupo2Permitido(p1)) return;
         const ls = ctx.msgDisponivelSecundario(p1, nomeRota, { km, ganho, semGanho: n >= 2 }).split('\n'); const k = ls.findIndex((l) => l.indexOf('🏠 Entrega:') === 0);
