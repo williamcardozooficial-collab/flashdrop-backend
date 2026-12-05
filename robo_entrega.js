@@ -126,8 +126,8 @@ module.exports = function instalarRoboEntrega(ctx) {
         est.pedagio = r2((await pedagioRota(CENTRO, est.col)) + (await pedagioRota(est.col, est.ent)));
         const t = r2(await calcTele({ loja_user: '__robo_admin__', distancia: est.desloc + k, entrega_lat: est.ent.lat, entrega_lng: est.ent.lng, tipo_pagamento: 'pix' }));
         est.teleDesloc = r2(t + est.pedagio); est.etapa = 'desloc';
-        diz('😕 Essa rota fica fora da nossa área.\nPra atender, a tele inclui o *deslocamento* do motoboy desde Caxias do Sul (' + String(est.desloc).replace('.', ',') + ' km até a coleta).' +
-          '\n\n🛵 *Tele com deslocamento: ' + reais(est.teleDesloc) + '*' + (est.pedagio > 0 ? '\n🚧 (já inclui ' + reais(est.pedagio) + ' de pedágio)' : '') + '\n\n' + n(1) + 'Aceitar\n' + n(2) + 'Não, obrigado');
+        // Primeiro só avisa que tem deslocamento; o valor total aparece se o cliente quiser ver
+        diz('😕 Essa rota fica fora da nossa área.\nPra atender, é cobrado um *deslocamento* do motoboy.\n\n' + n(1) + 'Ver quanto fica com o deslocamento\n' + n(2) + 'Não, obrigado');
         return;
       }
       if (est.aceitouDesloc) { est.desloc = Math.round(c.ida * 10) / 10; est.pedagio = r2((await pedagioRota(CENTRO, est.col)) + (await pedagioRota(est.col, est.ent))); }
@@ -138,7 +138,7 @@ module.exports = function instalarRoboEntrega(ctx) {
     const q = est.quando ? fmtDia(est.quando.lancar) + ' às ' + fmtHora(est.quando.lancar) : 'agora';
     diz('🧾 *Resumo da entrega*\n\n📤 *Coleta:* ' + est.col.nome + ' – ' + telTxt(est.col.tel) + '\n' + txtEnd(est.col) +
       '\n\n📥 *Entrega:* ' + est.ent.nome + ' – ' + telTxt(est.ent.tel) + '\n' + txtEnd(est.ent) +
-      '\n\n📅 *Vai pro sistema:* ' + q + '\n🛵 *Tele:* ' + reais(est.tele) + ' (' + String(k).replace('.', ',') + ' km' + (est.desloc ? ' + ' + String(est.desloc).replace('.', ',') + ' km de deslocamento' : '') + ')' + (est.pedagio > 0 ? '\n🚧 Inclui pedágio: ' + reais(est.pedagio) : '') + '\n💸 Pagamento *só por Pix*, antes do motoboy sair.\n\n' +
+      '\n\n📅 *Vai pro sistema:* ' + q + '\n🛵 *Tele:* ' + reais(est.tele) + (est.desloc ? ' (já com o deslocamento)' : '') + '\n💸 Pagamento *só por Pix*, antes do motoboy sair.\n\n' +
       n(1) + 'Confirmar e receber o Pix\n' + n(2) + 'Corrigir algo');
   }
   async function gerarPix(est, tel, diz) {
@@ -254,6 +254,10 @@ module.exports = function instalarRoboEntrega(ctx) {
         return irResumo(est, diz);
       }
       case 'desloc':
+        if (x === 1) { est.etapa = 'desloc_valor'; diz('🛵 Com o deslocamento, a entrega fica no total *' + reais(est.teleDesloc) + '*.\n\n' + n(1) + 'Aceitar\n' + n(2) + 'Não, obrigado'); return; }
+        if (x === 2) { diz('Tudo bem! Quando precisar é só mandar um *oi* 😉'); est.etapa = 'fim'; est.modo = null; return; }
+        diz('Responda ' + n(1) + 'pra ver o valor ou ' + n(2) + 'pra desistir.'); return;
+      case 'desloc_valor':
         if (x === 1) { est.aceitouDesloc = true; return irResumo(est, diz); }
         if (x === 2) { diz('Tudo bem! Quando precisar é só mandar um *oi* 😉'); est.etapa = 'fim'; est.modo = null; return; }
         diz('Responda ' + n(1) + 'pra aceitar ou ' + n(2) + 'pra desistir.'); return;
