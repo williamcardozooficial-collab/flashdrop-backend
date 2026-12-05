@@ -59,7 +59,7 @@ module.exports = function instalarCardapioFechado(ctx) {
   }
   // Como cobrar a entrega da loja: tabela do Flash Drop (por km), valor fixo, ou a loja informa em cada pedido
   const modoEntrega = (loja) => { const m = loja && loja.loja_entrega_modo; return m === 'fixo' ? 'fixo' : (m === 'plataforma' || !m ? 'plataforma' : 'sem_valor'); };
-  const FORMAS_CF = { dinheiro: '💵 Dinheiro', cartao: '💳 Cartão (maquininha da loja)', pix: '💸 Pix' };
+  const FORMAS_CF = { dinheiro: '💵 Dinheiro', aprox: '💳 Cartão por aproximação', cartao: '💳 Máquina de cartão', pix: '💸 Pix' };
   const formasCf = (loja) => { const v = loja && loja.loja_cf_formas !== null && loja.loja_cf_formas !== undefined ? String(loja.loja_cf_formas) : 'dinheiro,cartao,pix'; const f = v.split(',').map((x) => x.trim()).filter((x) => FORMAS_CF[x]); return f.length ? f : ['dinheiro']; };
   // A loja entrega o cardapio? (fora do horario com a chave do admin, OU a loja escolheu "entrega propria")
   const lojaEntregaPropria = (loja) => !!loja && loja.loja_cardapio_entrega === 'propria';
