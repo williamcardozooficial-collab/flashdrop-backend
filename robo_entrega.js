@@ -24,6 +24,8 @@ module.exports = function instalarRoboEntrega(ctx) {
       await pool.query(`CREATE TABLE IF NOT EXISTS robo_admin_entregas (id SERIAL PRIMARY KEY, telefone VARCHAR(20), dados JSONB,
         valor NUMERIC(10,2), payment_id VARCHAR(40), status VARCHAR(20) DEFAULT 'aguardando_pix', pedido_id INTEGER,
         ultimo_status VARCHAR(30), criado_em TIMESTAMP DEFAULT NOW(), atualizado_em TIMESTAMP DEFAULT NOW())`);
+      await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS deslocamento_km NUMERIC(10,1)');
+      await pool.query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS pedagio NUMERIC(10,2)');
     } catch (e) { console.error('[ROBO_ENTREGA] tabela:', e.message); }
   })();
 
@@ -69,6 +71,34 @@ module.exports = function instalarRoboEntrega(ctx) {
     return k === null ? null : Math.round(k * 10) / 10;
   }
 
+  // ---------- interurbano (passo 4) ----------
+  // Ponto de partida dos motoboys: CENTRO de Caxias do Sul (Praça Dante Alighieri)
+  const CENTRO = { lat: -29.1681, lng: -51.1794 };
+  // Pedágio: automático pela rota do Google (Routes API, moto). Cobra UMA vez, só no trajeto de ida (nunca a volta).
+  async function pedagioRota(a, b) {
+    const key = process.env.GOOGLE_MAPS_KEY; if (!key) return 0;
+    try {
+      const r = await axios.post('https://routes.googleapis.com/directions/v2:computeRoutes', {
+        origin: { location: { latLng: { latitude: a.lat, longitude: a.lng } } },
+        destination: { location: { latLng: { latitude: b.lat, longitude: b.lng } } },
+        travelMode: 'TWO_WHEELER', extraComputations: ['TOLLS'], routeModifiers: { vehicleInfo: { emissionType: 'GASOLINE' } }
+      }, { headers: { 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'routes.travelAdvisory.tollInfo' }, timeout: 12000 });
+      const ti = r.data && r.data.routes && r.data.routes[0] && r.data.routes[0].travelAdvisory && r.data.routes[0].travelAdvisory.tollInfo;
+      const p = ti && ti.estimatedPrice && ti.estimatedPrice[0];
+      return p ? r2((parseFloat(p.units) || 0) + (parseFloat(p.nanos) || 0) / 1e9) : 0;
+    } catch (e) { console.error('[ROBO_ENTREGA] pedágio (Routes API):', (e.response && e.response.data && e.response.data.error && e.response.data.error.message) || e.message); return 0; }
+  }
+  // Compensa? O cliente tem que pagar no mínimo 50% dos km que o motoboy roda no total
+  // (ida do Centro de Caxias até a coleta + a entrega + a volta pra Caxias). Pontas em Caxias não somam ida/volta.
+  async function contaInterurbano(est, kmRotaCli) {
+    const colCx = ehCaxias(est.col.cidade), entCx = ehCaxias(est.ent.cidade);
+    const ida = colCx ? 0 : await km(CENTRO, est.col);
+    const volta = entCx ? 0 : await km(est.ent, CENTRO);
+    if (ida === null || volta === null) return null;
+    const total = ida + kmRotaCli + volta;
+    return { ida, volta, total, compensa: total <= 0 || kmRotaCli / total >= 0.5 };
+  }
+
   // ---------- horário ----------
   function brAgora() { return new Date(Date.now() - 3 * 3600000); }
   function fmtHora(ms) { const d = new Date(ms - 3 * 3600000); return String(d.getUTCHours()).padStart(2, '0') + ':' + String(d.getUTCMinutes()).padStart(2, '0'); }
@@ -83,28 +113,42 @@ module.exports = function instalarRoboEntrega(ctx) {
   // ---------- resumo e Pix ----------
   async function irResumo(est, diz) {
     est.voltarResumo = false;
-    if (!ehCaxias(est.col.cidade) || !ehCaxias(est.ent.cidade)) {
-      diz('🛣️ Entrega fora de Caxias do Sul! Já chamei um atendente pra calcular essa rota com você 😉'); return 'pausar';
-    }
     const k = await km(est.col, est.ent);
     if (k === null) { diz('😕 Não consegui calcular a rota agora. Já chamei um atendente pra te ajudar!'); return 'pausar'; }
-    est.km = k;
-    est.tele = r2(await calcTele({ loja_user: '__robo_admin__', distancia: k, entrega_lat: est.ent.lat, entrega_lng: est.ent.lng, tipo_pagamento: 'pix' }));
+    est.km = k; est.desloc = 0; est.pedagio = 0;
+    const fora = !ehCaxias(est.col.cidade) || !ehCaxias(est.ent.cidade);
+    if (fora) {
+      const c = await contaInterurbano(est, k);
+      if (!c) { diz('😕 Não consegui calcular a rota agora. Já chamei um atendente pra te ajudar!'); return 'pausar'; }
+      if (!c.compensa && !est.aceitouDesloc) {
+        // Não compensa: oferece cobrando o deslocamento do Centro de Caxias até a coleta
+        est.desloc = Math.round(c.ida * 10) / 10;
+        est.pedagio = r2((await pedagioRota(CENTRO, est.col)) + (await pedagioRota(est.col, est.ent)));
+        const t = r2(await calcTele({ loja_user: '__robo_admin__', distancia: est.desloc + k, entrega_lat: est.ent.lat, entrega_lng: est.ent.lng, tipo_pagamento: 'pix' }));
+        est.teleDesloc = r2(t + est.pedagio); est.etapa = 'desloc';
+        diz('😕 Essa rota fica fora da nossa área.\nPra atender, a tele inclui o *deslocamento* do motoboy desde Caxias do Sul (' + String(est.desloc).replace('.', ',') + ' km até a coleta).' +
+          '\n\n🛵 *Tele com deslocamento: ' + reais(est.teleDesloc) + '*' + (est.pedagio > 0 ? '\n🚧 (já inclui ' + reais(est.pedagio) + ' de pedágio)' : '') + '\n\n' + n(1) + 'Aceitar\n' + n(2) + 'Não, obrigado');
+        return;
+      }
+      if (est.aceitouDesloc) { est.desloc = Math.round(c.ida * 10) / 10; est.pedagio = r2((await pedagioRota(CENTRO, est.col)) + (await pedagioRota(est.col, est.ent))); }
+      else est.pedagio = r2(await pedagioRota(est.col, est.ent));
+    }
+    est.tele = r2(r2(await calcTele({ loja_user: '__robo_admin__', distancia: est.desloc + k, entrega_lat: est.ent.lat, entrega_lng: est.ent.lng, tipo_pagamento: 'pix' })) + est.pedagio);
     est.etapa = 'resumo';
     const q = est.quando ? fmtDia(est.quando.lancar) + ' às ' + fmtHora(est.quando.lancar) : 'agora';
     diz('🧾 *Resumo da entrega*\n\n📤 *Coleta:* ' + est.col.nome + ' – ' + telTxt(est.col.tel) + '\n' + txtEnd(est.col) +
       '\n\n📥 *Entrega:* ' + est.ent.nome + ' – ' + telTxt(est.ent.tel) + '\n' + txtEnd(est.ent) +
-      '\n\n📅 *Vai pro sistema:* ' + q + '\n🛵 *Tele:* ' + reais(est.tele) + ' (' + String(k).replace('.', ',') + ' km)\n💸 Pagamento *só por Pix*, antes do motoboy sair.\n\n' +
+      '\n\n📅 *Vai pro sistema:* ' + q + '\n🛵 *Tele:* ' + reais(est.tele) + ' (' + String(k).replace('.', ',') + ' km' + (est.desloc ? ' + ' + String(est.desloc).replace('.', ',') + ' km de deslocamento' : '') + ')' + (est.pedagio > 0 ? '\n🚧 Inclui pedágio: ' + reais(est.pedagio) : '') + '\n💸 Pagamento *só por Pix*, antes do motoboy sair.\n\n' +
       n(1) + 'Confirmar e receber o Pix\n' + n(2) + 'Corrigir algo');
   }
   async function gerarPix(est, tel, diz) {
     const lj = await loja001();
-    if (!lj) { console.error('[ROBO_ENTREGA] loja 001 não encontrada (ROBO_LOJA_USER ou custom_id L000001)'); diz('😕 Tive um probleminha pra gerar o Pix. Já chamei um atendente!'); return 'pausar'; }
+    if (!lj) { console.error('[ROBO_ENTREGA] loja 001 não encontrada (ROBO_LOJA_USER ou custom_id L000000)'); diz('😕 Tive um probleminha pra gerar o Pix. Já chamei um atendente!'); return 'pausar'; }
     // Confere de novo o horário (o cliente pode ter demorado no resumo)
     if (est.quando && est.quando.lancar < Date.now()) { est.quando = null; }
     const r = await axios.post(urlInterna + '/mercadopago/gerar-pix', { valor: est.tele, userId: lj.id, userName: 'Robô WhatsApp – ' + String(est.col.nome || '').slice(0, 30) }, { timeout: 30000, validateStatus: () => true });
     if (r.status >= 300 || !r.data || !r.data.pix_code) { console.error('[ROBO_ENTREGA] Pix:', r.data && r.data.error); diz('😕 Não consegui gerar o Pix agora. Já chamei um atendente!'); return 'pausar'; }
-    const dados = { col: est.col, ent: est.ent, km: est.km, tele: est.tele, quando: est.quando, loja_id: lj.id };
+    const dados = { col: est.col, ent: est.ent, km: est.km, desloc: est.desloc || 0, pedagio: est.pedagio || 0, tele: est.tele, quando: est.quando, loja_id: lj.id };
     await pool.query('INSERT INTO robo_admin_entregas (telefone, dados, valor, payment_id) VALUES ($1,$2,$3,$4)', [tel, JSON.stringify(dados), est.tele, String(r.data.payment_id)]);
     est.etapa = 'pix';
     diz('💸 *Pix da tele: ' + reais(est.tele) + '*\n\nCopie o código abaixo e pague no app do seu banco 👇');
@@ -180,7 +224,10 @@ module.exports = function instalarRoboEntrega(ctx) {
         if (x === 2) { est.etapa = 'cidade_txt'; diz('🏙️ Qual a *cidade*?'); return; }
         diz(msgCidade(e)); return;
       case 'cidade_txt':
-        if (!t) return; e.cidade = t.slice(0, 40); return proximoLado(est, diz);
+        if (!t) return; e.cidade = t.slice(0, 40); est.aceitouDesloc = false;
+        // Endereço digitado: procura de novo na cidade certa (a localização já tem o ponto certo)
+        if (!e.porLoc && !(await achar(e))) { est.etapa = 'loc'; diz('😕 Não achei esse endereço em *' + e.cidade + '*. Manda a *localização* 📎 do lugar.'); return; }
+        return proximoLado(est, diz);
       case 'quando':
         if (x === 1) {
           if (!(await abertoEm(Date.now()))) { diz('😕 O Flash Drop está fechado agora. Escolha ' + n(2).trim() + ' pra marcar um horário.'); return; }
@@ -206,13 +253,17 @@ module.exports = function instalarRoboEntrega(ctx) {
         est.quando.lancar = Math.max(Date.now(), est.quando.hora - menos * 60000);
         return irResumo(est, diz);
       }
+      case 'desloc':
+        if (x === 1) { est.aceitouDesloc = true; return irResumo(est, diz); }
+        if (x === 2) { diz('Tudo bem! Quando precisar é só mandar um *oi* 😉'); est.etapa = 'fim'; est.modo = null; return; }
+        diz('Responda ' + n(1) + 'pra aceitar ou ' + n(2) + 'pra desistir.'); return;
       case 'resumo':
         if (x === 1) return gerarPix(est, tel, diz);
         if (x === 2) { est.etapa = 'corrigir'; diz('✏️ O que você quer corrigir?\n' + n(1) + 'Coleta\n' + n(2) + 'Entrega\n' + n(3) + 'Horário\n' + n(0) + 'Voltar ao resumo'); return; }
         diz('Responda ' + n(1) + 'pra confirmar ou ' + n(2) + 'pra corrigir.'); return;
       case 'corrigir':
         if (x === 0) return irResumo(est, diz);
-        if (x === 1 || x === 2) { est.lado = x === 1 ? 'col' : 'ent'; est[est.lado] = { cidade: CIDADE }; est.voltarResumo = true; est.etapa = 'nome'; diz(x === 1 ? '📤 Qual o *nome* de quem vai entregar o pacote pro motoboy?' : '📥 Quem vai *receber*? Qual o *nome*?'); return; }
+        if (x === 1 || x === 2) { est.lado = x === 1 ? 'col' : 'ent'; est[est.lado] = { cidade: CIDADE }; est.voltarResumo = true; est.aceitouDesloc = false; est.etapa = 'nome'; diz(x === 1 ? '📤 Qual o *nome* de quem vai entregar o pacote pro motoboy?' : '📥 Quem vai *receber*? Qual o *nome*?'); return; }
         if (x === 3) { est.etapa = 'quando'; diz('🕒 Quando você quer a entrega?\n' + n(1) + 'Agora\n' + n(2) + 'Em outro horário'); return; }
         diz('✏️ O que você quer corrigir?\n' + n(1) + 'Coleta\n' + n(2) + 'Entrega\n' + n(3) + 'Horário\n' + n(0) + 'Voltar ao resumo'); return;
       case 'pix':
@@ -245,24 +296,29 @@ module.exports = function instalarRoboEntrega(ctx) {
     const lj = (await pool.query('SELECT * FROM users WHERE id=$1', [d.loja_id])).rows[0];
     if (!lj) throw new Error('loja 001 sumiu');
     const s = (await pool.query('SELECT commission, commission_type, commission_min FROM settings WHERE id=1')).rows[0] || {};
-    const tele = r2(row.valor);
+    const tele = r2(row.valor), ped = r2(d.pedagio || 0), tabela = r2(tele - ped);
     const commRaw = parseFloat(s.commission) || 0;
-    const comm = r2(s.commission_type === 'percentual' ? Math.max(tele * commRaw / 100, parseFloat(s.commission_min) || 0) : commRaw);
+    // Pedágio vai inteiro pro motoboy: a comissão é só sobre a parte da tabela
+    const comm = r2(s.commission_type === 'percentual' ? Math.max(tabela * commRaw / 100, parseFloat(s.commission_min) || 0) : commRaw);
     const lancar = d.quando && d.quando.lancar > Date.now() ? d.quando.lancar : Date.now();
     const corpo = {
       loja_user: lj.username, loja_name: lj.name,
       endereco_coleta: [col.rua, col.numero, col.bairro, col.cidade].filter(Boolean).join(', '), bairro_coleta: col.bairro || null,
       complemento_coleta: col.compl || null,
-      obs_coleta: '📦 Entrega pedida pelo WhatsApp do Flash Drop | Coletar com: ' + col.nome + ' – ' + telTxt(col.tel),
+      obs_coleta: '📦 Entrega pedida pelo WhatsApp do Flash Drop | Coletar com: ' + col.nome + ' – ' + telTxt(col.tel) +
+        (d.desloc ? ' | 🛵 Inclui deslocamento de ' + String(d.desloc).replace('.', ',') + ' km (Centro de Caxias -> coleta)' : '') +
+        (ped > 0 ? ' | 🚧 Pedágio: ' + reais(ped) + ' (já na tele, é do motoboy)' : '') +
+        (!ehCaxias(col.cidade) || !ehCaxias(ent.cidade) ? ' | 🛣️ ' + (col.cidade || CIDADE) + ' -> ' + (ent.cidade || CIDADE) : ''),
       endereco_entrega: [ent.rua, ent.numero, ent.bairro, ent.cidade].filter(Boolean).join(', '), bairro_destino: ent.bairro || null,
       complemento_entrega: ent.compl || null, obs_entrega_loja: null,
       nome_cliente: ent.nome, telefone_cliente: ent.tel, cod_pedido: 'WA-' + row.id,
       cobrar_cliente: 'nao', valor_pedido: 0, tipo_pagamento: 'pix', valor_total: tele, valor_motoboy: r2(tele - comm), comissao: comm,
-      distancia: d.km, previsao: '', plataforma: 'telegram', launch_at: lancar,
+      distancia: r2((d.km || 0) + (d.desloc || 0)), previsao: '', plataforma: 'telegram', launch_at: lancar,
       coleta_lat: col.lat, coleta_lng: col.lng, entrega_lat: ent.lat, entrega_lng: ent.lng
     };
     const r = await axios.post(urlInterna + '/orders', corpo, { timeout: 30000, validateStatus: () => true });
     if (r.status >= 300 || !r.data || !r.data.id) throw new Error('POST /orders: ' + ((r.data && r.data.error) || r.status));
+    if (d.desloc || ped) await pool.query('UPDATE orders SET deslocamento_km=$2, pedagio=$3 WHERE id=$1', [r.data.id, d.desloc || null, ped || null]).catch(() => {});
     // Igual ao "Novo pedido" da loja: a tele sai do saldo da loja 001 (que acabou de receber o Pix)
     await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2', [tele, lj.id]);
     try { await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao, order_id) VALUES ($1,$2,$3,$4,$5)', [lj.id, 'debito_pedido', tele, 'Débito pedido #' + r.data.id + ' (robô WhatsApp)', r.data.id]); } catch (e) {}
