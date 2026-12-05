@@ -322,6 +322,10 @@ module.exports = function instalarRoboEntrega(ctx) {
     };
     const r = await axios.post(urlInterna + '/orders', corpo, { timeout: 30000, validateStatus: () => true });
     if (r.status >= 300 || !r.data || !r.data.id) throw new Error('POST /orders: ' + ((r.data && r.data.error) || r.status));
+    // Igual ao "Novo pedido" da loja: sai do 'novo' (que espera a loja aceitar e cancela sozinho) direto pro preparo,
+    // lançando agora ou no horário marcado
+    const pr = await axios.put(urlInterna + '/orders/' + r.data.id, { status: 'em_preparo', launch_at: lancar }, { timeout: 30000, validateStatus: () => true });
+    if (pr.status >= 300) console.error('[ROBO_ENTREGA] em_preparo #' + r.data.id + ':', pr.status, pr.data && pr.data.error);
     if (d.desloc || ped) await pool.query('UPDATE orders SET deslocamento_km=$2, pedagio=$3 WHERE id=$1', [r.data.id, d.desloc || null, ped || null]).catch(() => {});
     // Igual ao "Novo pedido" da loja: a tele sai do saldo da loja 001 (que acabou de receber o Pix)
     await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2', [tele, lj.id]);
