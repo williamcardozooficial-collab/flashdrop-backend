@@ -5304,7 +5304,7 @@ _cf = require('./cardapio_fechado')({ app, pool, axios, sanitize, tokenDe: _toke
 _cobpix = require('./cobranca_pix')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _msgcli = require('./mensagens_clientes')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _agend = require('./agendamento')({ app, pool, tokenDe: _tokenDe });
-_avisoLoja = require('./avisos_loja')({ app, pool, axios, tokenDe: _tokenDe, lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
+_avisoLoja = require('./avisos_loja')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _atend = require('./atendente_whatsapp')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotSecret: _LOJA_BOT_SECRET_ROTA, calcTele: (d) => _freteCheioCalculado(d), disponibilidadePagamento, estadoFuncionamento, configFuncionamento: _configFuncionamento, gerarPix: require('./cobranca_pix').gerarPixCopiaCola, porta: PORT });
 // Testes automatizados (so com FD_TEST=1): acesso aos jobs para simular o tempo
 if (process.env.FD_TEST === '1') global.__fdTest = { autoOffline: checkMotoboyAutoOffline, offlineDiario: checkOfflineDiarioMotoboys, msgDisponivelSecundario: _msgDisponivelSecundario, msgPreparoSecundario: _msgPreparoSecundario, checkLateArrivals, checkAndLaunchOrders, histDisponivel: _histDisponivel, premiacaoRota: _premiacaoRota, rota: () => _rota };

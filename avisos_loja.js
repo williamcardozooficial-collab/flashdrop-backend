@@ -2,9 +2,11 @@
 // ===== AVISOS PRO WHATSAPP DA LOJA =====
 // A loja marca "receber avisos" e informa outro numero (nao pode ser o mesmo que esta conectado no robo dela).
 // O robo da loja manda pra esse numero: pedido novo que chegou e lembrete das encomendas (de manha no dia e 30 min antes).
-// Gratis. Para o pedido do cardapio fechado ainda nao aceito, so o numero e o nome (os detalhes so depois de aceitar).
+// R$ 0,07 por aviso (igual as mensagens do robo); sem saldo o aviso nao sai (os alertas do painel continuam). Para o pedido do cardapio fechado ainda nao aceito, so o numero e o nome (os detalhes so depois de aceitar).
 module.exports = function instalarAvisosLoja(ctx) {
   const { app, pool, axios, tokenDe, lojaBotUrl, lojaBotSecret } = ctx;
+  const saldoBloqueadoLoja = ctx.saldoBloqueadoLoja || (async () => 0);
+  const PRECO = 0.07;
   const dig = (v) => String(v || '').replace(/\D/g, '');
   const fim8 = (v) => dig(v).slice(-8);
   const p2 = (x) => String(x).padStart(2, '0');
@@ -34,13 +36,21 @@ module.exports = function instalarAvisosLoja(ctx) {
   }
   async function enviar(lojaUser, texto) {
     await pronto;
-    const r = await pool.query("SELECT aviso_loja_on, aviso_loja_tel FROM users WHERE username=$1 AND role='loja'", [lojaUser]);
+    const r = await pool.query("SELECT id, name, username, credit, aviso_loja_on, aviso_loja_tel FROM users WHERE username=$1 AND role='loja'", [lojaUser]);
     const l = r.rows[0];
     if (!l || !l.aviso_loja_on || dig(l.aviso_loja_tel).length < 10) return false;
+    const bloq = await Promise.resolve(saldoBloqueadoLoja(lojaUser)).then((v) => parseFloat(v) || 0).catch(() => 0);
+    if ((parseFloat(l.credit) || 0) - bloq < PRECO) { console.log('[AVISO_LOJA] ' + lojaUser + ' sem saldo: aviso nao enviado'); return false; }
     try {
       await axios.post(lojaBotUrl + '/api/send-message', { lojaId: String(lojaUser), phone: dig(l.aviso_loja_tel), message: texto }, { headers: { 'x-bot-secret': lojaBotSecret }, timeout: 30000 });
-      return true;
     } catch (e) { console.error('[AVISO_LOJA] enviar ' + lojaUser + ':', e.message); return false; }
+    try {
+      await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2', [PRECO, l.id]);
+      await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao) VALUES ($1,$2,$3,$4)', [l.id, 'aviso_loja', PRECO, 'Aviso no WhatsApp da loja']);
+      await pool.query('UPDATE platform_wallet SET balance = balance + $1, total_ganho = total_ganho + $1, updated_at=NOW() WHERE id=1', [PRECO]);
+      await pool.query('INSERT INTO platform_events (tipo, valor, descricao) VALUES ($1,$2,$3)', ['receita_aviso_loja', PRECO, 'Aviso no WhatsApp da loja (' + (l.name || l.username) + ')']);
+    } catch (e) { console.error('[AVISO_LOJA] cobrar ' + lojaUser + ':', e.message); }
+    return true;
   }
 
   // ---------- pedido novo ----------
