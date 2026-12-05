@@ -42,6 +42,8 @@ module.exports = function instalarMensagensClientes(ctx) {
       'ALTER TABLE clientes_loja ADD COLUMN IF NOT EXISTS msgcli_sair BOOLEAN DEFAULT false',
       'ALTER TABLE clientes_loja ADD COLUMN IF NOT EXISTS msgcli_ausente_ref BIGINT',
       'ALTER TABLE clientes_loja ADD COLUMN IF NOT EXISTS msgcli_nunca_enviado BOOLEAN DEFAULT false',
+      // Ultimo envio automatico (pra "mandar de novo a cada X dias" se o cliente continuar sem pedir)
+      'ALTER TABLE clientes_loja ADD COLUMN IF NOT EXISTS msgcli_ultimo_auto BIGINT',
       `CREATE TABLE IF NOT EXISTS msgcli_fila (id SERIAL PRIMARY KEY, loja_id INTEGER NOT NULL, cliente_id INTEGER, celular VARCHAR(20) NOT NULL,
          tipo VARCHAR(10) NOT NULL, texto TEXT NOT NULL, agendado_para BIGINT NOT NULL, status VARCHAR(12) DEFAULT 'pendente',
          tentativas INTEGER DEFAULT 0, erro TEXT, criado_em TIMESTAMP DEFAULT NOW(), enviado_em TIMESTAMP)`,
@@ -51,7 +53,8 @@ module.exports = function instalarMensagensClientes(ctx) {
   }
   const pronto = criar();
 
-  const PADRAO = { horario: '11:00', ausente: { ativo: false, dias: 15, modo: 'sistema', texto: '' }, nunca: { ativo: false, dias: 7, modo: 'sistema', texto: '' } };
+  // repetir: depois de quantos dias manda de novo pro mesmo cliente que continua sem pedir (0 = so uma vez)
+  const PADRAO = { horario: '11:00', ausente: { ativo: false, dias: 15, modo: 'sistema', texto: '', repetir: 0 }, nunca: { ativo: false, dias: 7, modo: 'sistema', texto: '', repetir: 0 } };
   function config(u) {
     const c = (u && u.msgcli_config) || {};
     const tipo = (t) => Object.assign({}, PADRAO[t], c[t] || {});
@@ -101,7 +104,8 @@ module.exports = function instalarMensagensClientes(ctx) {
         const modo = x.modo === 'proprio' ? 'proprio' : 'sistema';
         const texto = String(x.texto || '').slice(0, 1000);
         if (x.ativo && modo === 'proprio' && !texto.trim()) throw new Error('Escreva a sua mensagem ou use a do sistema.');
-        return { ativo: !!x.ativo, dias: dias >= 1 ? Math.min(dias, 365) : PADRAO[t].dias, modo, texto };
+        const rep = Math.max(0, Math.min(365, parseInt(x.repetir, 10) || 0));
+        return { ativo: !!x.ativo, dias: dias >= 1 ? Math.min(dias, 365) : PADRAO[t].dias, modo, texto, repetir: rep };
       };
       let cfg; try { cfg = { horario: b.horario, ausente: tipo('ausente'), nunca: tipo('nunca') }; } catch (eV) { return res.status(400).json({ error: eV.message }); }
       await pool.query('UPDATE users SET msgcli_config=$1 WHERE id=$2', [JSON.stringify(cfg), u.id]);
@@ -186,25 +190,27 @@ module.exports = function instalarMensagensClientes(ctx) {
         const cfg = config(loja);
         const quando = proximoEnvio(cfg.horario);
         const cr = await pool.query(
-          `SELECT c.id, c.nome, c.celular, c.contador_desde, c.created_at, c.msgcli_ausente_ref, c.msgcli_nunca_enviado,
+          `SELECT c.id, c.nome, c.celular, c.contador_desde, c.created_at, c.msgcli_ausente_ref, c.msgcli_nunca_enviado, COALESCE(c.msgcli_ultimo_auto, (SELECT (EXTRACT(EPOCH FROM MAX(f.criado_em)) * 1000)::bigint FROM msgcli_fila f WHERE f.cliente_id=c.id AND f.tipo IN ('ausente','nunca'))) AS msgcli_ultimo_auto,
              EXISTS (SELECT 1 FROM orders o WHERE o.loja_user=$2 AND o.status='entregue' AND right(regexp_replace(o.telefone_cliente,'\\D','','g'),10)=right(regexp_replace(c.celular,'\\D','','g'),10)) AS ja_pediu,
              EXISTS (SELECT 1 FROM msgcli_fila f WHERE f.cliente_id=c.id AND f.status='pendente') AS na_fila
            FROM clientes_loja c WHERE c.loja_id=$1 AND c.msgcli_sair IS NOT TRUE AND length(regexp_replace(c.celular,'\\D','','g')) >= 10`, [loja.id, loja.username]);
+        const vezDeNovo = (c, rep) => rep > 0 && (parseInt(c.msgcli_ultimo_auto, 10) || 0) > 0 && Date.now() - parseInt(c.msgcli_ultimo_auto, 10) >= rep * 86400000;
         for (const c of cr.rows) {
           if (c.na_fila) continue;
           if (c.ja_pediu && cfg.ausente.ativo) {
             const dias = diasDesde(c.contador_desde);
-            if (dias !== null && dias >= cfg.ausente.dias && String(c.msgcli_ausente_ref || '') !== String(c.contador_desde || '')) {
+            const jaMandou = String(c.msgcli_ausente_ref || '') === String(c.contador_desde || '');
+            if (dias !== null && dias >= cfg.ausente.dias && (!jaMandou || vezDeNovo(c, parseInt(cfg.ausente.repetir, 10) || 0))) {
               const texto = montar(cfg.ausente.modo === 'proprio' ? cfg.ausente.texto : TEXTO_SISTEMA.ausente, c, loja, dias);
               await pool.query("INSERT INTO msgcli_fila (loja_id, cliente_id, celular, tipo, texto, agendado_para) VALUES ($1,$2,$3,'ausente',$4,$5)", [loja.id, c.id, c.celular, texto, quando]);
-              await pool.query('UPDATE clientes_loja SET msgcli_ausente_ref=contador_desde WHERE id=$1', [c.id]);
+              await pool.query('UPDATE clientes_loja SET msgcli_ausente_ref=contador_desde, msgcli_ultimo_auto=$2 WHERE id=$1', [c.id, Date.now()]);
             }
-          } else if (!c.ja_pediu && cfg.nunca.ativo && !c.msgcli_nunca_enviado) {
+          } else if (!c.ja_pediu && cfg.nunca.ativo && (!c.msgcli_nunca_enviado || vezDeNovo(c, parseInt(cfg.nunca.repetir, 10) || 0))) {
             const dias = diasDesde(c.created_at ? new Date(c.created_at).getTime() : c.contador_desde);
             if (dias !== null && dias >= cfg.nunca.dias) {
               const texto = montar(cfg.nunca.modo === 'proprio' ? cfg.nunca.texto : TEXTO_SISTEMA.nunca, c, loja, dias);
               await pool.query("INSERT INTO msgcli_fila (loja_id, cliente_id, celular, tipo, texto, agendado_para) VALUES ($1,$2,$3,'nunca',$4,$5)", [loja.id, c.id, c.celular, texto, quando]);
-              await pool.query('UPDATE clientes_loja SET msgcli_nunca_enviado=true WHERE id=$1', [c.id]);
+              await pool.query('UPDATE clientes_loja SET msgcli_nunca_enviado=true, msgcli_ultimo_auto=$2 WHERE id=$1', [c.id, Date.now()]);
             }
           }
         }
