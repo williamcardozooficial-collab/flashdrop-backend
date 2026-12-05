@@ -20,6 +20,7 @@ let _cf = null;
 let _cobpix = null; // Premium Cobranca Pix no WhatsApp (cobranca_pix.js)
 let _msgcli = null; // Premium mensagens pros clientes da loja (mensagens_clientes.js)
 let _atend = null; // Premium atendente do cardapio no WhatsApp (atendente_whatsapp.js)
+let _avisosLog = null; // registro dos avisos do WhatsApp do sistema (avisos_log.js)
 let _avisoLoja = null; // Avisos pro WhatsApp da loja: pedido novo e lembrete de encomenda (avisos_loja.js)
 let _agend = null; // Tempo de preparo e pedidos agendados (agendamento.js)
 
@@ -1523,10 +1524,7 @@ app.post('/orders', async (req, res) => {
           '📍 Coleta: ' + (pedido.endereco_coleta || '-') + '\n' +
           '🏠 Entrega: ' + (pedido.endereco_entrega || '-') + '\n\n' +
           '⏳ Aguardando um motoboy aceitar a corrida. Voce sera avisado por aqui.';
-        axios.post(botUrlColCriado + '/api/send-message',
-          { phone: pedido.telefone_coleta, message: msgColCriado },
-          { headers: { 'x-bot-secret': botSecretColCriado } }
-        ).catch(e => console.error('[BOT] Erro WhatsApp coleta criado:', e.message));
+        _avisoSistema(pedido.id, 'coleta_criada', pedido.telefone_coleta, msgColCriado);
       }
     } catch(eBotColCriado) { console.error('[BOT] Erro geral WhatsApp coleta criado:', eBotColCriado.message); }
   }
@@ -2083,10 +2081,7 @@ Motoboy ganha: R$ ${parseFloat(order.valor_motoboy).toFixed(2)}
           'Pedido #' + order.id + '\n' +
           'Motoboy: ' + mbColNome + (mbColPhone ? ('\n📞 Telefone: ' + mbColPhone) : '') + '\n\n' +
           'Ele esta indo ate o endereco de coleta buscar a encomenda.';
-        axios.post(botUrlColAceito + '/api/send-message',
-          { phone: order.telefone_coleta, message: msgColAceito },
-          { headers: { 'x-bot-secret': botSecretColAceito } }
-        ).catch(e => console.error('[BOT] Erro WhatsApp coleta aceito:', e.message));
+        _avisoSistema(order.id, 'motoboy_a_caminho_coleta', order.telefone_coleta, msgColAceito);
       }
     } catch(eBotColAceito) { console.error('[BOT] Erro geral WhatsApp coleta aceito:', eBotColAceito.message); }
   }
@@ -2127,10 +2122,7 @@ Motoboy ganha: R$ ${parseFloat(order.valor_motoboy).toFixed(2)}
           const msgColNaLoja = '📍 ' + mbNaLojaNome + ' chegou no local de coleta!\n\n' +
             'Pedido #' + order.id + '\n' +
             'Ele esta te aguardando para retirar a encomenda.';
-          axios.post(botUrlNaLoja + '/api/send-message',
-            { phone: order.telefone_coleta, message: msgColNaLoja },
-            { headers: { 'x-bot-secret': botSecretNaLoja } }
-          ).catch(e => console.error('[BOT] Erro WhatsApp coleta na_loja:', e.message));
+          _avisoSistema(order.id, 'motoboy_na_coleta', order.telefone_coleta, msgColNaLoja);
         }
       }
     } catch(eBotNaLoja) { console.error('[BOT] Erro geral WhatsApp na_loja:', eBotNaLoja.message); }
@@ -2143,10 +2135,7 @@ Motoboy ganha: R$ ${parseFloat(order.valor_motoboy).toFixed(2)}
       if (botUrlColetado && botSecretColetado && order.telefone_cliente) {
         const delivCode = order.delivery_code || '----'; let lojaPhoneColetado = null; try { const lRes = await pool.query('SELECT phone FROM users WHERE username=$1', [order.loja_user]); if (lRes.rows.length > 0) lojaPhoneColetado = lRes.rows[0].phone; } catch(eLpC) {} const lojaPhoneLineColetado = lojaPhoneColetado ? ('\n\n📞 Qualquer dúvida, entre em contato com a loja: ' + lojaPhoneColetado) : '';
         const msgColetado = _msgColetadoCliente(delivCode, lojaPhoneColetado);
-        axios.post(botUrlColetado + '/api/send-message',
-          { phone: order.telefone_cliente, message: msgColetado },
-          { headers: { 'x-bot-secret': botSecretColetado } }
-        ).catch(e => console.error('[BOT] Erro WhatsApp coletado cliente:', e.message));
+        _avisoSistema(order.id, 'coletado', order.telefone_cliente, msgColetado);
       }
     } catch(eBotColetado) { console.error('[BOT] Erro geral WhatsApp coletado:', eBotColetado.message); }
 
@@ -2195,10 +2184,7 @@ Motoboy ganha: R$ ${parseFloat(order.valor_motoboy).toFixed(2)}
       const botSecretNoCliente = process.env.BOT_SECRET;
       if (botUrlNoCliente && botSecretNoCliente && order.telefone_cliente) { let lojaPhoneNoCliente = null; let lojaCustomIdNoCliente = null; try { const lResNc = await pool.query('SELECT phone, custom_id FROM users WHERE username=$1', [order.loja_user]); if (lResNc.rows.length > 0) { lojaPhoneNoCliente = lResNc.rows[0].phone; lojaCustomIdNoCliente = lResNc.rows[0].custom_id; } } catch(eLpNc) {} const lojaPhoneLineNoCliente = lojaPhoneNoCliente ? ('\n\n📞 Qualquer dúvida, entre em contato com a loja: ' + lojaPhoneNoCliente) : ''; const avaliarLinkLineNoCliente = lojaCustomIdNoCliente ? ('\n\n⭐ Depois de receber seu pedido, que tal avaliar a loja? Sua opinião ajuda outros clientes!\nhttps://flashdrop-frontend-six.vercel.app/cardapio.html?id=' + lojaCustomIdNoCliente) : '';
         const msgNoCliente = _msgChegouCliente();
-        axios.post(botUrlNoCliente + '/api/send-message',
-          { phone: order.telefone_cliente, message: msgNoCliente },
-          { headers: { 'x-bot-secret': botSecretNoCliente } }
-        ).catch(e => console.error('[BOT] Erro WhatsApp no_cliente:', e.message));
+        _avisoSistema(order.id, 'motoboy_chegou', order.telefone_cliente, msgNoCliente);
       }
     } catch(eBotNoCliente) { console.error('[BOT] Erro geral WhatsApp no_cliente:', eBotNoCliente.message); }
 
@@ -5291,12 +5277,17 @@ function _avisoClienteRotaPreparo(order) {
     axios.post(_LOJA_BOT_URL_ROTA + '/api/send-message', { lojaId: String(order.loja_user), phone: order.telefone_cliente, message: msgPrep }, { headers: { 'x-bot-secret': _LOJA_BOT_SECRET_ROTA } }).catch(e => console.error('[ROTA PIX] em_preparo cliente:', e.message));
   } catch (e) { console.error('[ROTA PIX] aviso preparo cliente:', e.message); }
 }
+function _avisoSistema(pedidoId, tipo, phone, message) {
+  if (_avisosLog) return _avisosLog.enviar(pedidoId, tipo, phone, message);
+  const url = process.env.BOT_URL, sec = process.env.BOT_SECRET;
+  if (url && sec && phone) return axios.post(url + '/api/send-message', { phone, message }, { headers: { 'x-bot-secret': sec } }).catch(e => console.error('[BOT] aviso ' + tipo + ':', e.message));
+}
 async function _avisoClienteRotaColetado(order) {
   try {
     if (!order || !order.telefone_cliente) return;
     let telLoja = null; try { const l = await pool.query('SELECT phone FROM users WHERE username=$1', [order.loja_user]); if (l.rows.length) telLoja = l.rows[0].phone; } catch (e) {}
     const url = process.env.BOT_URL, sec = process.env.BOT_SECRET;
-    if (url && sec) axios.post(url + '/api/send-message', { phone: order.telefone_cliente, message: _msgColetadoCliente(order.delivery_code || '----', telLoja) }, { headers: { 'x-bot-secret': sec } }).catch(e => console.error('[BOT] Erro WhatsApp coletado cliente (rota PIX):', e.message));
+    if (url && sec) _avisoSistema(order.id, 'coletado', order.telefone_cliente, _msgColetadoCliente(order.delivery_code || '----', telLoja));
     axios.post(_LOJA_BOT_URL_ROTA + '/api/send-message', { lojaId: String(order.loja_user), phone: order.telefone_cliente, message: _msgColetadoCliente(order.delivery_code || '', telLoja) }, { headers: { 'x-bot-secret': _LOJA_BOT_SECRET_ROTA } }).catch(e => console.error('[LOJA BOT] Erro coletado cliente loja (rota PIX):', e.message));
   } catch (e) { console.error('[ROTA PIX] aviso coletado cliente:', e.message); }
 }
@@ -5306,6 +5297,7 @@ _cobpix = require('./cobranca_pix')({ app, pool, axios, tokenDe: _tokenDe, saldo
 _msgcli = require('./mensagens_clientes')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _agend = require('./agendamento')({ app, pool, tokenDe: _tokenDe });
 require('./wpp_sistema')({ app, axios, adminDe: _adminDe });
+_avisosLog = require('./avisos_log')({ app, pool, axios, adminDe: _adminDe });
 require('./robo_admin')({ app, pool, adminDe: _adminDe, estadoFuncionamento, configFuncionamento: _configFuncionamento,
   entrega: require('./robo_entrega')({ pool, axios, geo: () => _atend && _atend.geo, calcTele: (d) => _freteCheioCalculado(d), estadoFuncionamento, configFuncionamento: _configFuncionamento, porta: PORT }) });
 _avisoLoja = require('./avisos_loja')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
