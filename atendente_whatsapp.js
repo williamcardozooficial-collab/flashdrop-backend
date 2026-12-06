@@ -13,6 +13,7 @@ const DIAS_TESTE = 7;
 const TETO_SEM_PEDIDO = 40;
 const PAUSA_MS = 30 * 60 * 1000;
 const EXPIRA_MS = 30 * 60 * 1000;
+const TL = require('./tele_loja');
 const INATIVO_MS = 10 * 60 * 1000; // cliente parado no meio do pedido: encerra e avisa
 const TIPO_EVENTO = 'premium_atendente_whatsapp';
 const LINK_CARDAPIO = 'https://flashdrop-frontend-six.vercel.app/cardapio/';
@@ -55,6 +56,7 @@ module.exports = function instalarAtendente(ctx) {
       'ALTER TABLE produtos ADD COLUMN IF NOT EXISTS preparo_min INTEGER',
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_cardapio_entrega VARCHAR(12) DEFAULT 'flashdrop'",
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_entrega_valor NUMERIC(10,2) DEFAULT 0',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_entrega_tabela JSONB',
       'ALTER TABLE orders ADD COLUMN IF NOT EXISTS comprovante_em BIGINT',
       'ALTER TABLE users ADD COLUMN IF NOT EXISTS atend_ligado_em BIGINT',
       // Hora em que a loja ficou online (vale pra qualquer lugar que liga a loja): o robo responde so mensagens dai em diante
@@ -229,7 +231,7 @@ module.exports = function instalarAtendente(ctx) {
 
   // ---------- dados ----------
   async function dadosLoja(lojaRef) {
-    const r = await pool.query("SELECT id, username, name, slug, custom_id, address, lat, lng, credit, loja_online, loja_formas_pagamento, pix_key, pix_nome, cobpix_nome, cobpix_tipo, cobpix_chave, cobpix_teste_ate, atend_ativo, atend_teste_ate, atend_formas, atend_sug_ativo, atend_sug_cat, atend_sug_prods, atend_sug_texto, loja_entrega_modo, loja_entrega_valor, loja_cardapio_entrega, agend_ativo, preparo_min, loja_horarios_semana FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
+    const r = await pool.query("SELECT id, username, name, slug, custom_id, address, lat, lng, credit, loja_online, loja_formas_pagamento, pix_key, pix_nome, cobpix_nome, cobpix_tipo, cobpix_chave, cobpix_teste_ate, atend_ativo, atend_teste_ate, atend_formas, atend_sug_ativo, atend_sug_cat, atend_sug_prods, atend_sug_texto, loja_entrega_modo, loja_entrega_valor, loja_entrega_tabela, loja_cardapio_entrega, agend_ativo, preparo_min, loja_horarios_semana FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)", [String(lojaRef || '')]);
     return r.rows[0] || null;
   }
   async function cardapio(loja) {
@@ -1039,7 +1041,9 @@ module.exports = function instalarAtendente(ctx) {
       est.km = kmF || 0;
       const fixo = loja.loja_entrega_modo === 'fixo' && parseFloat(loja.loja_entrega_valor) > 0;
       est.semValorEntrega = !fixo && (loja.loja_entrega_modo === 'sem_valor' || kmF === null); // sem rota: a loja informa a entrega
-      est.teleBase = est.semValorEntrega ? 0 : fixo ? r2(loja.loja_entrega_valor) : await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: 'dinheiro' });
+      // Tabela propria da loja (por km ou por faixa), com o km da rota
+      const tab = !est.semValorEntrega && (loja.loja_entrega_modo === 'km' || loja.loja_entrega_modo === 'faixa') ? TL.calcular(loja.loja_entrega_modo, TL.limparTabela(loja.loja_entrega_tabela), est.km) : null;
+      est.teleBase = est.semValorEntrega ? 0 : fixo ? r2(loja.loja_entrega_valor) : tab !== null ? r2(tab) : await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: 'dinheiro' });
       est.etapa = 'pag'; diz(await msgPag(loja, est)); return;
     }
     const kmA = (await kmEntrega(loja, est)).km;

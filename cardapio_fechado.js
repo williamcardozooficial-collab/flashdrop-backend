@@ -38,6 +38,8 @@ module.exports = function instalarCardapioFechado(ctx) {
       "UPDATE users SET loja_entrega_modo='sem_valor' WHERE loja_entrega_modo='proprio'",
       // Quem entrega o cardapio com o Flash Drop ABERTO: 'flashdrop' (padrao) ou 'propria' (a loja entrega, igual ao fora do horario)
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_cardapio_entrega VARCHAR(12) DEFAULT 'flashdrop'",
+      // Tabela propria da loja (modos 'km' e 'faixa'): ver tele_loja.js
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_entrega_tabela JSONB',
       // Formas que o cliente escolhe no cardapio quando a entrega e da loja (dinheiro, cartao, pix)
       "ALTER TABLE users ADD COLUMN IF NOT EXISTS loja_cf_formas VARCHAR(60) DEFAULT 'dinheiro,cartao,pix'",
       // Pedido de entrega propria que a loja mandou pro Flash Drop entregar (vira um pedido novo, normal)
@@ -58,7 +60,23 @@ module.exports = function instalarCardapioFechado(ctx) {
     return { ativo: c.ativo, taxa: c.taxa, fechado, modo: c.ativo && fechado };
   }
   // Como cobrar a entrega da loja: tabela do Flash Drop (por km), valor fixo, ou a loja informa em cada pedido
-  const modoEntrega = (loja) => { const m = loja && loja.loja_entrega_modo; return m === 'fixo' ? 'fixo' : (m === 'plataforma' || !m ? 'plataforma' : 'sem_valor'); };
+  const TL = require('./tele_loja');
+  const modoEntrega = (loja) => { const m = loja && loja.loja_entrega_modo; return m === 'fixo' || m === 'km' || m === 'faixa' ? m : (m === 'plataforma' || !m ? 'plataforma' : 'sem_valor'); };
+  // Km da entrega no servidor: o da rota que o cardapio mandou, com piso na linha reta (nunca cobra menos por km "mexido")
+  function kmServidor(d, loja) {
+    let km = Math.max(0, (parseFloat(d.distancia) || 0) - 0.05);
+    try {
+      const p = [parseFloat(loja.lat), parseFloat(loja.lng), parseFloat(d.entrega_lat), parseFloat(d.entrega_lng)];
+      if (p.every((x) => isFinite(x) && x !== 0)) {
+        const R = 6371, rad = (x) => x * Math.PI / 180, dLa = rad(p[2] - p[0]), dLo = rad(p[3] - p[1]);
+        const a = Math.sin(dLa / 2) ** 2 + Math.cos(rad(p[0])) * Math.cos(rad(p[2])) * Math.sin(dLo / 2) ** 2;
+        km = Math.max(km, 2 * R * Math.asin(Math.sqrt(a)) * 0.98);
+      }
+    } catch (e) {}
+    return km;
+  }
+  // Valor da tabela propria da loja pra esse km (null = nao usa tabela propria)
+  function teleDaLoja(loja, km) { const m = modoEntrega(loja); if (m !== 'km' && m !== 'faixa') return null; return TL.calcular(m, TL.limparTabela(loja.loja_entrega_tabela), km); }
   const FORMAS_CF = { dinheiro: '💵 Dinheiro', aprox: '💳 Cartão por aproximação', cartao: '💳 Máquina de cartão', pix: '💸 Pix' };
   const formasCf = (loja) => { const v = loja && loja.loja_cf_formas !== null && loja.loja_cf_formas !== undefined ? String(loja.loja_cf_formas) : 'dinheiro,cartao,pix'; const f = v.split(',').map((x) => x.trim()).filter((x) => FORMAS_CF[x]); return f.length ? f : ['dinheiro']; };
   // A loja entrega o cardapio? (fora do horario com a chave do admin, OU a loja escolheu "entrega propria")
@@ -95,7 +113,7 @@ module.exports = function instalarCardapioFechado(ctx) {
       return false;
     }
     try {
-      const lr = await pool.query("SELECT username, name, phone, address, loja_online, loja_entrega_modo, loja_entrega_valor, loja_permite_retirada, loja_cf_formas FROM users WHERE username=$1 AND role='loja'", [d.loja_user]);
+      const lr = await pool.query("SELECT username, name, phone, address, lat, lng, loja_online, loja_entrega_modo, loja_entrega_valor, loja_entrega_tabela, loja_permite_retirada, loja_cf_formas FROM users WHERE username=$1 AND role='loja'", [d.loja_user]);
       const loja = lr.rows[0];
       if (!loja) { res.status(404).json({ error: 'Loja não encontrada.' }); return true; }
       if (!loja.loja_online) { res.status(403).json({ error: 'A loja está offline no momento.', loja_offline: true }); return true; }
@@ -108,7 +126,8 @@ module.exports = function instalarCardapioFechado(ctx) {
       if (retirada && loja.loja_permite_retirada !== true) { res.status(400).json({ error: 'Esta loja não faz retirada. Informe o endereço de entrega.' }); return true; }
       // Sem valor de entrega: o frete fica vazio e a loja informa depois de aceitar (ja vendo o endereco)
       const freteLoja = !retirada && modoEntrega(loja) === 'sem_valor';
-      const frete = retirada ? 0 : (freteLoja ? null : (modoEntrega(loja) === 'fixo' ? r2(loja.loja_entrega_valor) : Math.max(0, r2(d.valor_total))));
+      const tabela = retirada || freteLoja ? null : teleDaLoja(loja, kmServidor(d, loja));
+      const frete = retirada ? 0 : (freteLoja ? null : (modoEntrega(loja) === 'fixo' ? r2(loja.loja_entrega_valor) : tabela !== null ? r2(tabela) : Math.max(0, r2(d.valor_total))));
       // Forma que o cliente escolheu (o pedido continua "combinar com a loja"; a forma vai na observacao da loja)
       const fcli = String(d.cf_forma || '').trim();
       if (fcli && formasCf(loja).indexOf(fcli) !== -1 && !/Cliente vai pagar:/.test(d.obs_entrega_loja || '')) {
@@ -345,17 +364,23 @@ module.exports = function instalarCardapioFechado(ctx) {
   // ---------- configuracao ----------
   // Publico: o que o cardapio precisa saber (nada de token nem de saldo)
   app.get('/cardapio-fechado/estado', h(async (req, res) => {
-    const lr = await pool.query("SELECT loja_entrega_modo, loja_entrega_valor, loja_permite_retirada, loja_cardapio_entrega, loja_cf_formas FROM users WHERE id=$1 AND role='loja'", [parseInt(req.query.loja_id) || 0]);
+    const lr = await pool.query("SELECT loja_entrega_modo, loja_entrega_valor, loja_entrega_tabela, loja_permite_retirada, loja_cardapio_entrega, loja_cf_formas FROM users WHERE id=$1 AND role='loja'", [parseInt(req.query.loja_id) || 0]);
     const l = lr.rows[0] || {};
     const m = await modoDaLoja(l);
-    res.json({ modo: m.modo, propria: m.propria, chave: m.ativo, entrega_modo: modoEntrega(l), entrega_fixo: modoEntrega(l) === 'fixo' ? r2(l.loja_entrega_valor) : null, permite_retirada: l.loja_permite_retirada === true, pagamento: PAGAMENTO_SO_CARDAPIO,
+    res.json({ modo: m.modo, propria: m.propria, chave: m.ativo, entrega_modo: modoEntrega(l), entrega_fixo: modoEntrega(l) === 'fixo' ? r2(l.loja_entrega_valor) : null, entrega_tabela: TL.limparTabela(l.loja_entrega_tabela), permite_retirada: l.loja_permite_retirada === true, pagamento: PAGAMENTO_SO_CARDAPIO,
       formas: formasCf(l).map((id) => ({ id, nome: FORMAS_CF[id] })) });
   }));
   // Loja: "Valor da plataforma" ou "Sem valor de entrega"; "Permitir retirada na loja" (padrao NAO)
   app.post('/loja/cardapio-entrega', h(async (req, res) => {
     const lj = lojaDoToken(req); const b = req.body || {};
-    const modo = b.modo === undefined ? undefined : (['plataforma', 'sem_valor', 'fixo'].indexOf(b.modo) !== -1 ? b.modo : null);
+    const modo = b.modo === undefined ? undefined : (['plataforma', 'sem_valor', 'fixo', 'km', 'faixa'].indexOf(b.modo) !== -1 ? b.modo : null);
     if (modo === null) throw erro('Escolha como cobrar a entrega.');
+    let tabela = null;
+    if (b.tabela !== undefined || modo === 'km' || modo === 'faixa') {
+      tabela = TL.limparTabela(b.tabela);
+      if (modo === 'km' || modo === 'faixa') { const e = TL.validar(modo, tabela); if (e) throw erro(e); }
+      await pool.query('UPDATE users SET loja_entrega_tabela=$2 WHERE id=$1', [lj.id, JSON.stringify(tabela)]);
+    }
     let fixo = null;
     if (modo === 'fixo') { fixo = r2(String(b.valor_fixo || '').replace(',', '.')); if (!(fixo > 0) || fixo > 500) throw erro('Informe o valor fixo da entrega (ex: 8,00).'); }
     const ret = b.permite_retirada === undefined ? undefined : b.permite_retirada === true;
@@ -363,10 +388,10 @@ module.exports = function instalarCardapioFechado(ctx) {
     if (quem === null) throw erro('Escolha quem entrega o cardápio.');
     let formas = null;
     if (Array.isArray(b.formas)) { formas = b.formas.map(String).filter((x) => FORMAS_CF[x]); if (!formas.length) throw erro('Deixe pelo menos uma forma de pagamento marcada.'); formas = formas.join(','); }
-    const r = await pool.query('UPDATE users SET loja_entrega_modo=COALESCE($1, loja_entrega_modo), loja_permite_retirada=COALESCE($2, loja_permite_retirada), loja_entrega_valor=COALESCE($4, loja_entrega_valor), loja_cardapio_entrega=COALESCE($5, loja_cardapio_entrega), loja_cf_formas=COALESCE($6, loja_cf_formas) WHERE id=$3 RETURNING loja_entrega_modo, loja_permite_retirada, loja_entrega_valor, loja_cardapio_entrega, loja_cf_formas',
+    const r = await pool.query('UPDATE users SET loja_entrega_modo=COALESCE($1, loja_entrega_modo), loja_permite_retirada=COALESCE($2, loja_permite_retirada), loja_entrega_valor=COALESCE($4, loja_entrega_valor), loja_cardapio_entrega=COALESCE($5, loja_cardapio_entrega), loja_cf_formas=COALESCE($6, loja_cf_formas) WHERE id=$3 RETURNING loja_entrega_modo, loja_entrega_tabela, loja_permite_retirada, loja_entrega_valor, loja_cardapio_entrega, loja_cf_formas',
       [modo === undefined ? null : modo, ret === undefined ? null : ret, lj.id, fixo, quem === undefined ? null : quem, formas]);
     const u = r.rows[0];
-    res.json({ ok: true, entrega_modo: modoEntrega(u), entrega_fixo: r2(u.loja_entrega_valor), permite_retirada: u.loja_permite_retirada === true, entrega: u.loja_cardapio_entrega || 'flashdrop', formas: formasCf(u) });
+    res.json({ ok: true, entrega_modo: modoEntrega(u), entrega_fixo: r2(u.loja_entrega_valor), entrega_tabela: TL.limparTabela(u.loja_entrega_tabela), permite_retirada: u.loja_permite_retirada === true, entrega: u.loja_cardapio_entrega || 'flashdrop', formas: formasCf(u) });
   }));
   function exigirAdmin(req) { const a = adminDe(req); if (!a.user) throw erro('Só o admin pode fazer isso.', a.erro === 'nao_admin' ? 403 : 401, { motivo: a.erro }); return a.user; }
   app.put('/settings/cardapio-fechado', h(async (req, res) => {
