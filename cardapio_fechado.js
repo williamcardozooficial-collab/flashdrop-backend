@@ -375,11 +375,13 @@ module.exports = function instalarCardapioFechado(ctx) {
     const lj = lojaDoToken(req); const b = req.body || {};
     const modo = b.modo === undefined ? undefined : (['plataforma', 'sem_valor', 'fixo', 'km', 'faixa'].indexOf(b.modo) !== -1 ? b.modo : null);
     if (modo === null) throw erro('Escolha como cobrar a entrega.');
-    let tabela = null;
     if (b.tabela !== undefined || modo === 'km' || modo === 'faixa') {
-      tabela = TL.limparTabela(b.tabela);
+      // Sem tabela no pedido: usa a que ja esta guardada
+      let bruta = b.tabela;
+      if (bruta === undefined) { const g = await pool.query('SELECT loja_entrega_tabela FROM users WHERE id=$1', [lj.id]); bruta = (g.rows[0] || {}).loja_entrega_tabela; }
+      const tabela = TL.limparTabela(bruta);
       if (modo === 'km' || modo === 'faixa') { const e = TL.validar(modo, tabela); if (e) throw erro(e); }
-      await pool.query('UPDATE users SET loja_entrega_tabela=$2 WHERE id=$1', [lj.id, JSON.stringify(tabela)]);
+      if (b.tabela !== undefined) await pool.query('UPDATE users SET loja_entrega_tabela=$2 WHERE id=$1', [lj.id, JSON.stringify(tabela)]);
     }
     let fixo = null;
     if (modo === 'fixo') { fixo = r2(String(b.valor_fixo || '').replace(',', '.')); if (!(fixo > 0) || fixo > 500) throw erro('Informe o valor fixo da entrega (ex: 8,00).'); }
