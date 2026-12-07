@@ -54,6 +54,21 @@ module.exports = function instalarLimpezaPedidos(ctx) {
   }
   if (process.env.FD_TEST !== '1') { setInterval(() => { talvezLimpar().catch(() => {}); }, 60 * 60 * 1000).unref(); setTimeout(() => { talvezLimpar().catch(() => {}); }, 60 * 1000).unref(); }
 
+  // Uma vez so (pedido do William em 07/12/2026): apaga agora todos os cancelados que ja existiam
+  if (process.env.FD_TEST !== '1') setTimeout(async () => {
+    try {
+      await pronto;
+      await pool.query('ALTER TABLE settings ADD COLUMN IF NOT EXISTS limpeza_cancel_inicial BOOLEAN DEFAULT false');
+      const f = await pool.query('SELECT limpeza_cancel_inicial FROM settings WHERE id=1');
+      if (f.rows[0] && f.rows[0].limpeza_cancel_inicial) return;
+      await pool.query('UPDATE settings SET limpeza_cancel_inicial=true WHERE id=1');
+      const m = await pool.query("UPDATE orders SET limpeza_cancelado_em=1 WHERE status LIKE 'cancelado%'");
+      console.log('[LIMPEZA PEDIDOS] limpeza inicial: ' + (m.rowCount || 0) + ' cancelado(s) marcados pra apagar agora');
+      const n = await limpar();
+      console.log('[LIMPEZA PEDIDOS] limpeza inicial concluída: ' + n + ' pedido(s) apagado(s)');
+    } catch (e) { console.error('[LIMPEZA PEDIDOS] limpeza inicial:', e.message); }
+  }, 30 * 1000).unref();
+
   app.get('/admin/limpeza-pedidos', async (req, res) => {
     try {
       const a = adminDe(req); if (!a || !a.user) return res.status(401).json({ error: 'Faça login de novo.' });
