@@ -11,7 +11,7 @@ module.exports = function instalarRoboAdmin(ctx) {
   const entrega = ctx.entrega || null; // robo_entrega.js (opção 1)
   const BOT_SECRET = () => process.env.BOT_SECRET || '';
   const PAUSA_ATENDENTE_MS = 2 * 3600000;     // chamou atendente: robo fica quieto por 2h (o William assume)
-  const PAUSA_RESPOSTA_MS = 30 * 60000;       // William respondeu pelo celular: 30 min
+  const PAUSA_RESPOSTA_MS = 2 * 3600000;      // William respondeu pelo celular: 2h (ele assumiu)
   const EXPIRA_MS = 60 * 60000;               // conversa parada por 1h volta pro comeco
   const INATIVO_MS = 10 * 60000;              // parou de responder no meio: encerra e avisa
   const SITE = 'https://flashdrop-frontend-six.vercel.app';
@@ -153,7 +153,7 @@ module.exports = function instalarRoboAdmin(ctx) {
       await pronto;
       const b = req.body || {}; const tel = fim10(b.phone); if (tel.length < 10) return res.json({ respostas: [] });
       const agora = Date.now();
-      // William respondeu pelo celular: o robô fica quieto naquela conversa por 30 min
+      // William respondeu pelo celular: o robô fica quieto naquela conversa por 2h
       if (b.deMim) {
         await pool.query('INSERT INTO robo_admin_sessao (telefone, pausado_ate, atualizado_em) VALUES ($1,$2,$3) ON CONFLICT (telefone) DO UPDATE SET pausado_ate=GREATEST(robo_admin_sessao.pausado_ate, EXCLUDED.pausado_ate), atualizado_em=EXCLUDED.atualizado_em', [tel, agora + PAUSA_RESPOSTA_MS, agora]);
         return res.json({ respostas: [] });
@@ -199,7 +199,8 @@ module.exports = function instalarRoboAdmin(ctx) {
         est.hist = h.slice(-20);
       }
       await pool.query(`INSERT INTO robo_admin_sessao (telefone, estado, pausado_ate, atualizado_em) VALUES ($1,$2,$3,$4)
-        ON CONFLICT (telefone) DO UPDATE SET estado=EXCLUDED.estado, pausado_ate=EXCLUDED.pausado_ate, atualizado_em=EXCLUDED.atualizado_em`, [tel, JSON.stringify(est), pausa, agora]);
+        ON CONFLICT (telefone) DO UPDATE SET estado=EXCLUDED.estado, atualizado_em=EXCLUDED.atualizado_em,
+        pausado_ate=CASE WHEN robo_admin_sessao.pausado_ate > $4 THEN robo_admin_sessao.pausado_ate ELSE EXCLUDED.pausado_ate END`, [tel, JSON.stringify(est), pausa, agora]); // nao apaga a pausa de quem o William assumiu no meio
       res.json({ respostas: r.out });
     } catch (e) { console.error('[ROBO_ADMIN] erro:', e.message); res.json({ respostas: [] }); }
   });
