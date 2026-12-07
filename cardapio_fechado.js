@@ -141,7 +141,7 @@ module.exports = function instalarCardapioFechado(ctx) {
          VALUES ($1,$2,'cardapio',$3,$4,$5,$6,$7,$8,$9,$10,$11,'nao',$12,$13,0,0,0,$14,'novo',0,$15,$16,$17,$18,$19,$20,$21,true,$22,$23,$24,$25) RETURNING id`,
         [loja.username, loja.name, d.endereco_coleta || null, d.bairro_coleta || null, retirada ? 'Retirada na loja' : sanitize(d.endereco_entrega), retirada ? null : (d.bairro_destino || null), retirada ? null : sanitize(d.complemento_entrega),
           nome, tel, d.cpf_cliente || null, d.cod_pedido || null, tipo, r2(d.valor_pedido), retirada ? 0 : num(d.distancia), loja.phone || null, d.obs_coleta || null, d.obs_entrega_loja || null,
-          num(d.coleta_lat), num(d.coleta_lng), retirada ? null : num(d.entrega_lat), retirada ? null : num(d.entrega_lng), m.taxa, frete, retirada, freteLoja]
+          num(d.coleta_lat), num(d.coleta_lng), retirada ? null : num(d.entrega_lat), retirada ? null : num(d.entrega_lng), /^WA-/.test(String(d.cod_pedido || '')) ? r2(m.taxa / 2) : m.taxa, frete, retirada, freteLoja] // pedido do robo da loja: metade da taxinha
       );
       console.log('[CARDAPIO_FECHADO] Pedido #' + ins.rows[0].id + ' recebido para a loja ' + loja.username);
       if (d._agendado) await pool.query('UPDATE orders SET agendado_para=$2 WHERE id=$1', [ins.rows[0].id, d._agendado]).catch((e) => console.error('[CARDAPIO_FECHADO] agendado:', e.message));

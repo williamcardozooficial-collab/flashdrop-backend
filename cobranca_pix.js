@@ -298,7 +298,17 @@ module.exports = function instalarCobrancaPix(ctx) {
     const ehPix = order.tipo_pagamento === 'pix_direto' || order.tipo_pagamento === 'pix' || /Cliente vai pagar: PIX/.test(order.obs_entrega_loja || '');
     const msg = '❌ *Seu pedido #' + order.id + ' foi cancelado pela loja.*' + (ehPix ? '\n\nSe você já pagou o Pix, fale com a loja aqui pra combinar a devolução.' : '') + '\n\nQualquer dúvida, é só chamar aqui. 😉';
     try { await enviarBot(order.loja_user, order.telefone_cliente, msg); }
-    catch (e) { console.error('[CANCELADO] aviso pedido #' + order.id + ':', e.message); }
+    catch (e) { console.error('[CANCELADO] aviso pedido #' + order.id + ':', e.message); return; }
+    // R$ 0,07 pelo aviso (como as mensagens do robo); cobra mesmo sem saldo (fica negativo); gratis no teste do robo atendente
+    try {
+      const PRECO = 0.07;
+      const lr = await pool.query("SELECT id, atend_teste_ate FROM users WHERE username=$1 AND role='loja'", [order.loja_user]);
+      const l = lr.rows[0]; if (!l || (parseInt(l.atend_teste_ate, 10) || 0) > Date.now()) return;
+      await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2', [PRECO, l.id]);
+      await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao) VALUES ($1,$2,$3,$4)', [l.id, 'aviso_cancelado_whatsapp', PRECO, 'Aviso de cancelado no WhatsApp - Pedido #' + order.id]);
+      await pool.query('UPDATE platform_wallet SET balance = balance + $1, total_ganho = total_ganho + $1, updated_at=NOW() WHERE id=1', [PRECO]);
+      await pool.query('INSERT INTO platform_events (tipo, valor, descricao, order_id) VALUES ($1,$2,$3,$4)', ['receita_aviso_cancelado', PRECO, 'Aviso de cancelado WhatsApp - Pedido #' + order.id + ' (' + order.loja_user + ')', order.id]);
+    } catch (e) { console.error('[CANCELADO] cobrança aviso pedido #' + order.id + ':', e.message); }
   }
   return { aoChegar, aoPreparar, enviarConfirmacao, montarMensagem, gerarPixCopiaCola, normalizarChave, avisarCancelado };
 };

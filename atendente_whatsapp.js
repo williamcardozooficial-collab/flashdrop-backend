@@ -514,6 +514,9 @@ module.exports = function instalarAtendente(ctx) {
     if (!est.etapa || est.etapa === 'fim' || (parseInt(s.atualizado_em, 10) || 0) < agora - EXPIRA_MS || (parseInt(s.pausado_ate, 10) || 0) > 0) est = { etapa: 'novo' };
     let cobradas = parseInt(s.cobradas, 10) || 0;
     if (est.etapa === 'novo') cobradas = 0;
+    // Conversa ja comecada: o robo termina o atendimento mesmo sem saldo (o saldo pode ficar negativo).
+    // Conversa nova so comeca com saldo.
+    const conversaNova = ['novo', 'fim'].indexOf(est.etapa) !== -1;
     const st = estadoLoja(loja);
     const saida = []; let pausar = null;
     const msg = { tipo: b.tipo || 'chat', texto: String(b.texto || '').trim(), lat: parseFloat(b.lat), lng: parseFloat(b.lng), nomeContato: b.nomeContato || '' };
@@ -557,8 +560,10 @@ module.exports = function instalarAtendente(ctx) {
     if (cobrar > 0) {
       const valor = r2(cobrar * PRECO_MSG);
       const bloq = await Promise.resolve(saldoBloqueadoLoja(loja.username)).then((v) => parseFloat(v) || 0).catch(() => 0);
-      const deb = await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2 AND COALESCE(credit,0) - $3 >= $1 RETURNING credit', [valor, loja.id, bloq]);
-      if (!deb.rows.length) { console.log('[ATENDENTE] ' + loja.username + ' sem saldo: robo quieto'); return []; }
+      const deb = conversaNova
+        ? await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2 AND COALESCE(credit,0) - $3 >= $1 RETURNING credit', [valor, loja.id, bloq])
+        : await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2 RETURNING credit', [valor, loja.id]);
+      if (!deb.rows.length) { console.log('[ATENDENTE] ' + loja.username + ' sem saldo: robo quieto (conversa nova)'); return []; }
       // O saldo da loja sai na hora; o extrato e o caixa recebem UMA linha por atendimento (no pedido ou quando a conversa expira)
       try { await pool.query('UPDATE atend_sessao SET acum_valor=COALESCE(acum_valor,0)+$3, acum_msgs=COALESCE(acum_msgs,0)+$4, acum_inicio=COALESCE(acum_inicio,$5) WHERE loja_id=$1 AND telefone=$2', [loja.id, tel, valor, cobrar, Date.now()]); }
       catch (eC) { console.error('[ATENDENTE] cobrança:', eC.message); }
@@ -1135,13 +1140,8 @@ module.exports = function instalarAtendente(ctx) {
     if (!est.formas.length) est.formas = [{ id: 'dinheiro' }];
     return '💰 Como você vai pagar?\n\n' + est.formas.map((f, i) => n(i + 1) + NOME_PAG[f.id] + (f.indisponivel ? ' (indisponível agora)' : '') + (f.id === 'cartao_credito' || f.id === 'cartao_debito' ? ' – a tele é cobrada ida e volta' : '') + (f.id === 'cartao_aproximacao' ? ' – somente por aproximação' : '') + (f.id === 'pix_direto' ? ' (código Pix aqui no WhatsApp)' : '')).join('\n');
   }
-  // Pix pelo robo: precisa da chave do Premium de confirmacao e saldo pros R$ 0,50 (ou estar no teste gratis dele)
-  async function podePix(loja) {
-    if (!(loja.cobpix_chave && loja.cobpix_nome && ctx.gerarPix)) return false;
-    if ((parseInt(loja.cobpix_teste_ate, 10) || 0) > Date.now()) return true;
-    const bloq = await Promise.resolve(saldoBloqueadoLoja(loja.username)).then((v) => parseFloat(v) || 0).catch(() => 0);
-    return (parseFloat(loja.credit) || 0) - bloq >= PRECO_PIX;
-  }
+  // Pix pelo robo: precisa so da chave Pix da loja. Nao cobra os R$ 0,50 (a mensagem do QR conta como as outras, R$ 0,07)
+  async function podePix(loja) { return !!(loja.cobpix_chave && loja.cobpix_nome && ctx.gerarPix); }
   async function irPagamento(loja, est, diz) {
     // Encomenda: com o cardapio fechado ligado vai pro card da loja (taxinha), no dia ela escolhe Flash Drop ou entrega propria
     if (est.agendado_para && est.cfAtivo) est.fechado = true;
@@ -1225,15 +1225,10 @@ module.exports = function instalarAtendente(ctx) {
     pausar('pedido_feito'); // depois do pedido (comprovante, duvidas) quem conversa e a loja
   }
 
-  // Cobra os R$ 0,50 do Pix mandado pelo robo (mesma cobranca da Confirmacao Premium; gratis no teste dela)
+  // Pix mandado pelo robo: so marca o pedido (sem os R$ 0,50 desde 07/12/2026; a mensagem do QR ja foi cobrada como as outras)
   async function cobrarPix(loja, pedidoId, valor) {
     try {
       await pool.query('UPDATE orders SET cobpix_enviada=true, cobpix_valor=$2 WHERE id=$1', [pedidoId, valor]);
-      if ((parseInt(loja.cobpix_teste_ate, 10) || 0) > Date.now()) return;
-      await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2', [PRECO_PIX, loja.id]);
-      await pool.query('INSERT INTO loja_wallet_events (loja_id, tipo, valor, descricao) VALUES ($1,$2,$3,$4)', [loja.id, 'premium_confirmacao_whatsapp', PRECO_PIX, 'Pix no WhatsApp (atendente) - Pedido #' + pedidoId]);
-      await pool.query('UPDATE platform_wallet SET balance = balance + $1, total_ganho = total_ganho + $1, updated_at=NOW() WHERE id=1', [PRECO_PIX]);
-      await pool.query('INSERT INTO platform_events (tipo, valor, descricao, order_id) VALUES ($1,$2,$3,$4)', ['receita_premium_confirmacao_whatsapp', PRECO_PIX, 'Pix WhatsApp (atendente) - Pedido #' + pedidoId + ' (' + (loja.name || loja.username) + ')', pedidoId]);
     } catch (e) { console.error('[ATENDENTE] cobrança Pix pedido #' + pedidoId + ':', e.message); }
   }
 
