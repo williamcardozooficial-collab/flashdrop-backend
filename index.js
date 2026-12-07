@@ -5323,6 +5323,7 @@ _agend = require('./agendamento')({ app, pool, tokenDe: _tokenDe });
 _minimos = require('./minimos')({ app, pool, tokenDe: _tokenDe });
 require('./wpp_sistema')({ app, axios, adminDe: _adminDe });
 _avisosLog = require('./avisos_log')({ app, pool, axios, adminDe: _adminDe });
+try { require('./limpeza_pedidos')({ app, pool, adminDe: _adminDe }); } catch (e) { console.error('[LIMPEZA PEDIDOS] não carregou:', e.message); }
 require('./robo_admin')({ app, pool, adminDe: _adminDe, estadoFuncionamento, configFuncionamento: _configFuncionamento,
   entrega: require('./robo_entrega')({ pool, axios, geo: () => _atend && _atend.geo, calcTele: (d) => _freteCheioCalculado(d), estadoFuncionamento, configFuncionamento: _configFuncionamento, porta: PORT }) });
 _avisoLoja = require('./avisos_loja')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
