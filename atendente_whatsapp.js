@@ -298,6 +298,31 @@ module.exports = function instalarAtendente(ctx) {
     } catch (e) {}
     return null;
   }
+  // Sugestoes de endereco do Google (ate 5, como no Google Maps), so na cidade da loja
+  async function sugerirRuas(rua, numero, cidade, perto) {
+    const key = process.env.GOOGLE_MAPS_KEY; if (!key || !rua) return [];
+    const input = [rua, numero].filter(Boolean).join(', ') + (cidade ? ', ' + cidade : '');
+    const daCidade = (txt) => !cidade || semAc(txt).indexOf(semAc(cidade)) !== -1;
+    const limpar = (txt) => String(txt || '').replace(/,?\s*(Brasil|Brazil)$/i, '').replace(/\s*-\s*RS$/i, '').replace(new RegExp(',?\\s*' + (cidade || '#').replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\s*$', 'i'), '').trim();
+    let lista = [];
+    try { // API classica
+      const params = { input, key, language: 'pt-BR', components: 'country:br', types: 'address' };
+      if (perto) { params.location = perto.lat + ',' + perto.lng; params.radius = 30000; }
+      const r = await axios.get('https://maps.googleapis.com/maps/api/place/autocomplete/json', { params, timeout: 10000 });
+      if (r.data && r.data.status && ['OK', 'ZERO_RESULTS'].indexOf(r.data.status) === -1) console.error('[ATENDENTE] sugestoes Google:', r.data.status, r.data.error_message || '');
+      lista = ((r.data && r.data.predictions) || []).map((x) => x.description);
+    } catch (e) { console.error('[ATENDENTE] sugestoes Google:', e.message); }
+    if (!lista.length) {
+      try { // API nova (se a classica nao estiver liberada)
+        const body = { input, languageCode: 'pt-BR', includedRegionCodes: ['br'] };
+        if (perto) body.locationBias = { circle: { center: { latitude: perto.lat, longitude: perto.lng }, radius: 30000 } };
+        const r = await axios.post('https://places.googleapis.com/v1/places:autocomplete', body, { headers: { 'X-Goog-Api-Key': key }, timeout: 10000 });
+        lista = ((r.data && r.data.suggestions) || []).map((x) => x.placePrediction && x.placePrediction.text && x.placePrediction.text.text).filter(Boolean);
+      } catch (e) { console.error('[ATENDENTE] sugestoes Google (nova):', (e.response && e.response.status) || e.message); }
+    }
+    const vistos = new Set();
+    return lista.filter(daCidade).map((d) => ({ consulta: d, texto: limpar(d) })).filter((x) => { const k = semAc(x.texto); if (!x.texto || vistos.has(k)) return false; vistos.add(k); return true; }).slice(0, 5);
+  }
   async function reverso(lat, lng) {
     try {
       const r = await axios.get('https://nominatim.openstreetmap.org/reverse', { params: { lat, lon: lng, format: 'json' }, headers: UA, timeout: 10000 });
@@ -765,7 +790,11 @@ module.exports = function instalarAtendente(ctx) {
         const bs = await bairrosDaRua(est.end.rua, est.end.cidade || cidadeLoja(loja));
         if (bs && bs.length === 1) { est.end.bairro = bs[0].bairro; if (bs[0].rua) est.end.rua = bs[0].rua; est.etapa = 'tipo'; diz(msgTipo()); return; }
         if (bs && bs.length > 1) { est.bairros = bs; est.etapa = 'bairro'; diz('Encontrei essa rua em mais de um bairro. Qual é o seu?\n\n' + bs.map((q, i) => n(i + 1) + q.bairro).join('\n') + '\n' + n(0) + 'Não está na lista'); return; }
-        // Nao achou: tenta no Google (corrige erro de digitacao) antes de pedir a localizacao
+        // Nao achou: sugestoes do Google (ate 5) pro cliente escolher
+        let perto = null; try { perto = await coordLoja(loja); } catch (eP) {}
+        const sugs = await sugerirRuas(est.end.rua, est.end.numero, est.end.cidade || cidadeLoja(loja), perto);
+        if (sugs.length) { est.sugs = sugs; est.etapa = 'rua_sug'; diz(msgSugs(sugs)); return; }
+        // Sem sugestoes: tenta achar direto no Google (corrige erro de digitacao) antes de pedir a localizacao
         const g = await ruaPeloGoogle(est.end.rua, est.end.numero, est.end.cidade || cidadeLoja(loja));
         if (g) {
           const corrigiu = semAc(g.rua) !== semAc(est.end.rua);
@@ -773,6 +802,21 @@ module.exports = function instalarAtendente(ctx) {
           if (g.bairro) { if (corrigiu) diz('📍 Achei: *' + g.rua + ', ' + est.end.numero + '* – ' + g.bairro); est.etapa = 'tipo'; diz(msgTipo()); return; }
         }
         est.etapa = 'loc'; diz(msgLoc('Não encontrei essa rua 😕')); return;
+      }
+      case 'rua_sug': {
+        const sugs = est.sugs || [];
+        if (x === 0) { est.sugs = null; est.etapa = 'rua'; diz('✏️ Escreva o nome da *rua* de novo (confira se está certinho):'); return; }
+        const sg = x ? sugs[x - 1] : null;
+        if (!sg) { naoEntendi(); diz(msgSugs(sugs)); return; }
+        const g = await ruaPeloGoogle(sg.consulta, '', est.end.cidade || cidadeLoja(loja));
+        est.sugs = null;
+        if (g && g.rua) {
+          est.end.rua = g.rua; if (g.bairro) est.end.bairro = g.bairro;
+          const num = (sg.texto.match(/,\s*(\d+[a-zA-Z]?)\b/) || [])[1]; if (num) est.end.numero = num;
+          if (!est.end.bairro) { const pb = sg.texto.split(' - ')[1]; if (pb) est.end.bairro = pb.split(',')[0].trim(); }
+          if (est.end.bairro) { est.etapa = 'tipo'; diz(msgTipo()); return; }
+        }
+        est.etapa = 'loc'; diz(msgLoc('Não consegui confirmar esse endereço 😕')); return;
       }
       case 'bairro': {
         const bs = est.bairros || [];
@@ -1007,6 +1051,9 @@ module.exports = function instalarAtendente(ctx) {
   async function irCats(loja, est, diz) { const cats = await cardapio(loja); if (!cats.length) { est.etapa = 'menu'; diz('O cardápio ainda está vazio 😕 Peça pelo link: ' + linkDe(loja)); return; } est.etapa = 'cats'; diz(msgCats(cats, (est.carrinho || []).length)); }
   async function reenviar(loja, est, diz) { if (est.etapa === 'menu' || est.etapa === 'novo') { est.etapa = 'menu'; diz(msgMenu(loja)); } else if (est.etapa === 'carrinho') diz(msgCarrinho(est.carrinho)); else if (est.etapa === 'resumo' && est.resumoTxt) diz(est.resumoTxt); }
   const msgTipo = () => 'É *casa* ou *apartamento*?\n' + n(1) + 'Casa\n' + n(2) + 'Apartamento / condomínio';
+  const msgSugs = (sugs) => sugs.length === 1
+    ? '🤔 Não achei exatamente essa rua. É esta?\n\n' + n(1) + sugs[0].texto + '\n' + n(0) + 'Não, escrever de novo'
+    : '🤔 Não achei exatamente essa rua. Seria alguma destas?\n\n' + sugs.map((x, i) => n(i + 1) + x.texto).join('\n') + '\n' + n(0) + 'Nenhuma, escrever de novo';
   const msgLoc = (antes) => (antes ? antes + '\n\n' : '') + '📍 Pode me mandar sua *localização*? Toque no 📎 *clipe* > *Localização* > *Localização atual*.\n\n✏️ Ou escreva o *nome da rua* de novo (confira se está certinho).\n\nSe não conseguir, responda *9* que eu chamo a loja.';
   function msgSalvos(ops) { return '📍 Onde vamos entregar?\n\n' + ops.map((e, i) => n(i + 1) + textoEnd(e) + (e.ultimo ? ' (último pedido)' : '')).join('\n') + '\n' + n(ops.length + 1) + 'Outro endereço'; }
   async function iniciarEndereco(loja, tel, est, diz) {
