@@ -630,10 +630,47 @@ module.exports = function instalarAtendente(ctx) {
     if (await oferecerSugestao(loja, est, diz)) return;
     return iniciarEndereco(loja, tel, est, diz);
   }
+  // ---------- links do Google Maps ----------
+  const ETAPAS_END = ['rua', 'numero', 'bairro', 'rua_sug', 'ref', 'end_escolha', 'tipo', 'tem_bloco', 'bloco', 'apto', 'loc', 'loc_conf', 'loc_rua', 'loc_bairro', 'loc_numero'];
+  function linkMaps(texto) {
+    const m = String(texto || '').match(/https?:\/\/(?:maps\.app\.goo\.gl|goo\.gl\/maps|(?:www\.)?google\.[a-z.]+\/maps|maps\.google\.[a-z.]+|g\.co\/kgs)[^\s]*/i);
+    return m ? m[0] : null;
+  }
+  function coordsDoTexto(u) {
+    let x = String(u || ''); try { x = decodeURIComponent(x); } catch (e) {}
+    const pares = [/!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)/, /[?&](?:q|query|ll|center|destination|daddr)=(-?\d{1,2}\.\d+),\s*(-?\d{1,3}\.\d+)/, /\/place\/(-?\d{1,2}\.\d+),\s*(-?\d{1,3}\.\d+)/, /\/search\/(-?\d{1,2}\.\d+),\s*\+?(-?\d{1,3}\.\d+)/, /@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)/];
+    for (const re of pares) { const m = x.match(re); if (m) { const lat = parseFloat(m[1]), lng = parseFloat(m[2]); if (Math.abs(lat) <= 90 && Math.abs(lng) <= 180 && lat && lng) return { lat, lng }; } }
+    return null;
+  }
+  async function coordsDoLink(url) {
+    try {
+      let atual = url;
+      for (let i = 0; i < 6; i++) {
+        const c = coordsDoTexto(atual); if (c) return c;
+        const r = await axios.get(atual, { maxRedirects: 0, validateStatus: () => true, timeout: 8000, headers: { 'User-Agent': 'Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 Chrome/120 Mobile Safari/537.36' } });
+        const prox = r.headers && (r.headers.location || r.headers.Location);
+        if (prox && r.status >= 300 && r.status < 400) { atual = new URL(prox, atual).toString(); continue; }
+        const corpo = typeof r.data === 'string' ? r.data.slice(0, 400000) : '';
+        const c2 = coordsDoTexto(corpo); if (c2) return c2;
+        // So o nome do lugar no link (q=Rua X, 10...): acha pelo endereco
+        let q = null; try { q = new URL(atual).searchParams.get('q'); } catch (e) {}
+        if (q && /[a-z]/i.test(q)) { const g = await geocodificar(q); if (g) return { lat: parseFloat(g.lat), lng: parseFloat(g.lng) }; }
+        return null;
+      }
+    } catch (e) { console.error('[ATENDENTE] link do mapa:', e.message); }
+    return null;
+  }
   function umNum(texto) { const t = String(texto).trim(); return /^\d{1,2}$/.test(t) ? parseInt(t, 10) : null; }
 
   async function passo(loja, tel, est, msg, saida, pausar) {
     const diz = (t, qr, loc) => saida.push(loc ? { texto: t, loc } : qr ? { texto: t, qr } : { texto: t });
+    // Link do Google Maps (ex: alguem mandou a localizacao pelo Google): vira localizacao, como o pin do WhatsApp
+    if (msg.tipo === 'chat' && linkMaps(msg.texto)) {
+      const c = await coordsDoLink(linkMaps(msg.texto));
+      if (c) msg = { tipo: 'location', lat: c.lat, lng: c.lng };
+      else if (ETAPAS_END.indexOf(est.etapa) !== -1) { est.end = est.end || { cidade: cidadeLoja(loja) }; est.etapa = 'loc'; diz(msgLoc('Não consegui abrir esse link de mapa 😕')); return; }
+      else { diz('Não consegui abrir esse link de mapa 😕 Quando eu pedir o endereço, mande a localização pelo 📎 *clipe* do WhatsApp.'); return reenviar(loja, est, diz); }
+    }
     const t = msg.tipo === 'chat' ? msg.texto : '';
     const x = umNum(t);
     const naoEntendi = (prompt) => diz('Não entendi 😅 ' + (prompt || 'Responda com o número da opção.'));
@@ -858,7 +895,7 @@ module.exports = function instalarAtendente(ctx) {
         if (isFinite(lat) && isFinite(lng) && lat && lng) { est.end = est.end || { cidade: cidadeLoja(loja) }; return usarLocalizacao(est, lat, lng, diz); }
         if (x === 9) { diz('👍 Já chamei um atendente da loja pra te ajudar com o endereço. Aguarde um pouquinho!'); pausar('atendente'); est.etapa = 'fim'; return; }
         // Escreveu o nome da rua de novo: tenta com ele
-        if (!x && t.length >= 3 && /[a-zà-ú]{3}/i.test(t)) { est.end = est.end || { cidade: cidadeLoja(loja) }; est.end.rua = t.slice(0, 120); est.end.bairro = ''; est.etapa = 'numero'; diz('Qual o *número*?'); return; }
+        if (!x && t.length >= 3 && /[a-zà-ú]{3}/i.test(t) && !/https?:\/\//i.test(t)) { est.end = est.end || { cidade: cidadeLoja(loja) }; est.end.rua = t.slice(0, 120); est.end.bairro = ''; est.etapa = 'numero'; diz('Qual o *número*?'); return; }
         diz(msgLoc()); return;
       }
       case 'ag_dia': {
