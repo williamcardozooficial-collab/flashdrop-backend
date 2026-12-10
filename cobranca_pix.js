@@ -314,3 +314,5 @@ module.exports = function instalarCobrancaPix(ctx) {
 };
 module.exports.gerarPixCopiaCola = gerarPixCopiaCola;
 module.exports.normalizarChave = normalizarChave;
+module.exports.cpfValido = cpfValido;
+module.exports.cnpjValido = cnpjValido;

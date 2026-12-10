@@ -9,6 +9,7 @@
 module.exports = function instalarRoboAdmin(ctx) {
   const { app, pool, adminDe, estadoFuncionamento, configFuncionamento } = ctx;
   const entrega = ctx.entrega || null; // robo_entrega.js (opção 1)
+  const admWpp = ctx.admWpp || null;   // admin_wpp.js (modo administrador pros números do painel)
   const BOT_SECRET = () => process.env.BOT_SECRET || '';
   const PAUSA_ATENDENTE_MS = 2 * 3600000;     // chamou atendente: robo fica quieto por 2h (o William assume)
   const PAUSA_RESPOSTA_MS = 2 * 3600000;      // William respondeu pelo celular: 2h (ele assumiu)
@@ -39,6 +40,8 @@ module.exports = function instalarRoboAdmin(ctx) {
     n(1) + '📦 Pedir uma entrega\n' + n(2) + '🏪 Cadastrar minha loja\n' + n(3) + '🏍️ Quero ser motoboy\n' +
     n(4) + '❓ Como funciona pra lojas\n' + n(5) + '❓ Como funciona pra motoboys\n' + n(6) + '🛵 Vi uma entrega no grupo\n' +
     n(7) + '🙋 Falar com um atendente\n\nResponda com o número da opção.' + RODAPE + '\n❌ _Pra cancelar, envie_ *CANCELAR*';
+  // Números de administrador (painel) veem uma opção a mais
+  const MENU_ADM = MENU.replace('\n\nResponda com o número da opção.', '\n' + n(8) + '🔐 Modo administrador\n\nResponda com o número da opção.');
   const VOLTAR = '\n\n' + n(0) + 'Voltar ao menu';
   const LOJA_MENU = '🏪 *Como funciona pra lojas* — sobre o que você quer saber?\n\n' +
     n(1) + 'Como pedir um motoboy\n' + n(2) + 'Saldo e recarga por Pix\n' + n(3) + 'Cardápio online\n' +
@@ -68,7 +71,7 @@ module.exports = function instalarRoboAdmin(ctx) {
   const ATENDENTE = '🙋 Pronto! Já chamei um atendente pra falar com você. Aguarde um pouquinho 😉';
 
   // ---------- conversa ----------
-  async function passo(est, txt, msg, tel) {
+  async function passo(est, txt, msg, tel, adm) {
     const x = /^\s*\d{1,2}\s*$/.test(txt) ? parseInt(txt, 10) : NaN;
     const out = [];
     const diz = (t, extra) => out.push(Object.assign({ texto: t }, extra || {}));
@@ -93,6 +96,7 @@ module.exports = function instalarRoboAdmin(ctx) {
         if (x === 5) { est.etapa = 'faq_moto'; diz(MOTO_MENU); return { out }; }
         if (x === 6) { diz(VI_GRUPO + RODAPE); est.etapa = 'fim'; return { out }; }
         if (x === 7) { diz(ATENDENTE); return { out, pausar: true }; }
+        if (x === 8 && adm) return { out, abrirAdm: true };
         diz('Não entendi 😅 Responda só com o *número* da opção.\n\n' + MENU); return { out };
       case 'faq_loja':
       case 'faq_moto': {
@@ -142,7 +146,7 @@ module.exports = function instalarRoboAdmin(ctx) {
   }
   // O robo do WhatsApp do sistema pergunta se precisa ficar acordado (sem segredo: so diz sim/nao)
   app.get('/robo-admin/acordado', async (req, res) => {
-    try { await pronto; const fd = await fdAberto(); const robo = (await roboLigado()) && (await roboNoHorario()); res.json({ acordado: fd || robo, fd_aberto: fd, robo_no_horario: robo }); }
+    try { await pronto; const fd = await fdAberto(); const robo = (await roboLigado()) && (await roboNoHorario()); const adm = admWpp ? await admWpp.precisaAcordado() : false; res.json({ acordado: fd || robo || adm, fd_aberto: fd, robo_no_horario: robo, admin: adm }); }
     catch (e) { res.json({ acordado: true }); }
   });
 
@@ -159,11 +163,14 @@ module.exports = function instalarRoboAdmin(ctx) {
         return res.json({ respostas: [] });
       }
       await fdAberto(); // atualiza o estado do Flash Drop (pra avisar o horario das entregas)
-      if (!(await roboLigado()) || !(await roboNoHorario(agora))) return res.json({ respostas: [] });
-      const s = (await pool.query('SELECT * FROM robo_admin_sessao WHERE telefone=$1', [tel])).rows[0];
-      if (s && (parseInt(s.pausado_ate, 10) || 0) > agora) return res.json({ respostas: [] });
-      let est = (s && s.estado) || {};
       const txt = String(b.texto || '').trim();
+      // Número de administrador (painel): modo administrador funciona sempre (robô desligado, fora do horário ou pausado)
+      const adm = admWpp ? await admWpp.adminDoTel(b.phone) : null;
+      if (adm) { const ra = await admWpp.mensagem(b.phone, txt, adm, false); if (ra) return res.json({ respostas: ra }); }
+      if (!adm && (!(await roboLigado()) || !(await roboNoHorario(agora)))) return res.json({ respostas: [] });
+      const s = (await pool.query('SELECT * FROM robo_admin_sessao WHERE telefone=$1', [tel])).rows[0];
+      if (!adm && s && (parseInt(s.pausado_ate, 10) || 0) > agora) return res.json({ respostas: [] });
+      let est = (s && s.estado) || {};
       const ultimo = parseInt(s && s.atualizado_em, 10) || 0;
       // Acabou de receber a resposta (link, explicação): "obrigado", "ok" etc. nos próximos 10 min não abrem o menu de novo;
       // um número vale como escolha do menu.
@@ -188,7 +195,9 @@ module.exports = function instalarRoboAdmin(ctx) {
         else { est = { etapa: 'menu' }; r = { out: [{ texto: MENU }] }; }
         est._voltou = true;
       }
-      else r = await passo(est, txt, { lat: b.lat, lng: b.lng }, tel);
+      else r = await passo(est, txt, { lat: b.lat, lng: b.lng }, tel, adm);
+      if (r.abrirAdm) { est = { etapa: 'novo' }; r = { out: await admWpp.mensagem(b.phone, txt, adm, true) }; }
+      if (adm && r.out) r.out = r.out.map((o) => (o && typeof o.texto === 'string' && o.texto.indexOf(MENU) !== -1 ? Object.assign({}, o, { texto: o.texto.replace(MENU, MENU_ADM) }) : o));
       const pausa = r.pausar ? agora + PAUSA_ATENDENTE_MS : 0;
       if (r.pausar) est = { etapa: 'fim' };
       // Guarda cada pergunta feita (pra poder VOLTAR). Sem imagem do QR; no máximo as 20 últimas.

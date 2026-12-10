@@ -18,6 +18,7 @@ let _rota = null;
 // Cardapio com a Flash Drop fechada (cardapio_fechado.js): so age em pedidos so_cardapio ou com a chave do admin ligada.
 let _cf = null;
 let _cobpix = null; // Premium Cobranca Pix no WhatsApp (cobranca_pix.js)
+let _admWpp = null; // Modo administrador no WhatsApp do sistema (admin_wpp.js)
 let _msgcli = null; // Premium mensagens pros clientes da loja (mensagens_clientes.js)
 let _atend = null; // Premium atendente do cardapio no WhatsApp (atendente_whatsapp.js)
 // Grupo dos motoboys: anota em cada pedido se ele ja foi avisado no grupo principal/secundario
@@ -965,6 +966,7 @@ app.post('/register', async (req, res) => {
     const regRole = role || 'motoboy';
     const rcid = await atribuirCustomIdUnico(r.rows[0].id, regRole);
     if (rcid) r.rows[0].custom_id = rcid;
+    if (_admWpp) _admWpp.cadastroNovo(r.rows[0].id); // avisa os administradores no WhatsApp
         // Processar referral_code se fornecido
     if (referral_code && referral_code.trim()) {
       try {
@@ -1006,7 +1008,9 @@ app.post('/register', async (req, res) => {
 
 app.post('/users/:id/approve', async (req, res) => {
   try {
+        const _antes = await pool.query('SELECT approved FROM users WHERE id=$1', [req.params.id]);
         const r = await pool.query('UPDATE users SET approved=true WHERE id=$1 RETURNING id,username,password,name,phone,approved,role', [req.params.id]);
+        if (_admWpp && r.rows[0] && _antes.rows[0] && _antes.rows[0].approved === false) _admWpp.feito('cadastro', r.rows[0], 'aprovado', _admWpp.quemDe(req));
             // Envia WhatsApp ao usuÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂÃÂ¡rio aprovado
     try {
       const botUrl = process.env.BOT_URL;
@@ -1056,7 +1060,9 @@ app.put('/users/:id', async (req, res) => {
 
 app.delete('/users/:id', async (req, res) => {
   try {
+    const _pend = await pool.query('SELECT id,name,role,approved FROM users WHERE id=$1', [req.params.id]).catch(() => ({ rows: [] }));
     await pool.query('DELETE FROM users WHERE id=$1', [req.params.id]);
+    if (_admWpp && _pend.rows[0] && _pend.rows[0].approved === false) _admWpp.feito('cadastro', _pend.rows[0], 'recusado', _admWpp.quemDe(req));
     res.json({ ok: true });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
@@ -2322,6 +2328,7 @@ app.post('/withdrawals/:id/pagar-mp', async (req, res) => {
     }
     await pool.query("UPDATE withdrawals SET status='aprovado', obs=$1, updated_at=NOW() WHERE id=$2",
       ['Pago via Mercado Pago. Payment ID: ' + paymentId + ' Status: ' + paymentStatus, w.id]);
+    if (_admWpp) _admWpp.feito('saque', w, 'aprovado', { nome: 'o painel (Mercado Pago)', tel: '', painel: true });
 
     res.json({ ok: true, payment_id: paymentId, status: paymentStatus });
   } catch(e) {
@@ -2343,6 +2350,7 @@ app.post('/withdrawals', async (req, res) => {
       'INSERT INTO withdrawals (motoboy_id, motoboy_name, loja_id, loja_name, valor, pix_key) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *',
       [motoboy_id || null, motoboy_name || null, loja_id || null, loja_name || null, valor, pix_key]
     );
+    if (_admWpp) _admWpp.saqueNovo(r.rows[0]); // avisa os administradores no WhatsApp (com o Pix copia e cola)
     if (bot) bot.sendMessage(ADMIN_ID, '\uD83D\uDCB8 Novo Pedido de Saque!\n\nMotoboy: ' + r.rows[0].motoboy_name + '\nValor: R$ ' + parseFloat(r.rows[0].valor).toFixed(2) + '\nChave PIX: ' + r.rows[0].pix_key + '\n\nAcesse o painel admin para processar.').catch(function(){});
     res.json(r.rows[0]);
   } catch(e) { res.status(500).json({ error: e.message }); }
@@ -2364,6 +2372,7 @@ app.put('/withdrawals/:id', async (req, res) => {
       }
     }
     const updated = await pool.query('SELECT * FROM withdrawals WHERE id=$1', [req.params.id]);
+    if (_admWpp && (status === 'aprovado' || status === 'recusado')) _admWpp.feito('saque', updated.rows[0], status, _admWpp.quemDe(req));
     res.json(updated.rows[0]);
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
@@ -5324,7 +5333,8 @@ _minimos = require('./minimos')({ app, pool, tokenDe: _tokenDe });
 require('./wpp_sistema')({ app, axios, adminDe: _adminDe });
 _avisosLog = require('./avisos_log')({ app, pool, axios, adminDe: _adminDe });
 try { require('./limpeza_pedidos')({ app, pool, adminDe: _adminDe }); } catch (e) { console.error('[LIMPEZA PEDIDOS] não carregou:', e.message); }
-require('./robo_admin')({ app, pool, adminDe: _adminDe, estadoFuncionamento, configFuncionamento: _configFuncionamento,
+_admWpp = require('./admin_wpp')({ app, pool, axios, adminDe: _adminDe, porta: PORT });
+require('./robo_admin')({ app, pool, adminDe: _adminDe, estadoFuncionamento, configFuncionamento: _configFuncionamento, admWpp: _admWpp,
   entrega: require('./robo_entrega')({ pool, axios, geo: () => _atend && _atend.geo, calcTele: (d) => _freteCheioCalculado(d), estadoFuncionamento, configFuncionamento: _configFuncionamento, porta: PORT }) });
 _avisoLoja = require('./avisos_loja')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotUrl: _LOJA_BOT_URL_ROTA, lojaBotSecret: _LOJA_BOT_SECRET_ROTA });
 _atend = require('./atendente_whatsapp')({ app, pool, axios, tokenDe: _tokenDe, saldoBloqueadoLoja: (u) => getSaldoBloqueadoLoja(u), lojaBotSecret: _LOJA_BOT_SECRET_ROTA, calcTele: (d) => _freteCheioCalculado(d), disponibilidadePagamento, estadoFuncionamento, configFuncionamento: _configFuncionamento, gerarPix: require('./cobranca_pix').gerarPixCopiaCola, minimos: _minimos, lojaBotUrl: _LOJA_BOT_URL_ROTA, porta: PORT });
