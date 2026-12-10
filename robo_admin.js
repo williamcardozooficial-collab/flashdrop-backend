@@ -4,7 +4,7 @@
 // Só funciona com o robô LIGADO no painel admin e dentro do HORÁRIO DO ROBÔ (configurado no admin; padrão 08:00-23:59).
 // As entregas seguem o horário do Flash Drop (com feriados): fechado, o robô avisa e deixa agendar.
 // "#" ou a opção do atendente: o robô para de responder aquela pessoa (o William vê pelas notificações do celular).
-// Se o William responder pelo celular, o robô para naquela conversa por 30 min.
+// Se o William responder pelo celular (texto, áudio, foto...), o robô para naquela conversa por 10 min (renova a cada resposta dele).
 // CANCELAR / SAIR só encerra a conversa de agora (nada fica gravado).
 module.exports = function instalarRoboAdmin(ctx) {
   const { app, pool, adminDe, estadoFuncionamento, configFuncionamento } = ctx;
@@ -12,7 +12,7 @@ module.exports = function instalarRoboAdmin(ctx) {
   const admWpp = ctx.admWpp || null;   // admin_wpp.js (modo administrador pros números do painel)
   const BOT_SECRET = () => process.env.BOT_SECRET || '';
   const PAUSA_ATENDENTE_MS = 2 * 3600000;     // chamou atendente: robo fica quieto por 2h (o William assume)
-  const PAUSA_RESPOSTA_MS = 2 * 3600000;      // William respondeu pelo celular: 2h (ele assumiu)
+  const PAUSA_RESPOSTA_MS = 10 * 60000;       // William respondeu pelo celular: 10 min, renova a cada mensagem dele; depois o robo volta
   const EXPIRA_MS = 60 * 60000;               // conversa parada por 1h volta pro comeco
   const INATIVO_MS = 10 * 60000;              // parou de responder no meio: encerra e avisa
   const SITE = 'https://flashdrop-frontend-six.vercel.app';
@@ -157,9 +157,9 @@ module.exports = function instalarRoboAdmin(ctx) {
       await pronto;
       const b = req.body || {}; const tel = fim10(b.phone); if (tel.length < 10) return res.json({ respostas: [] });
       const agora = Date.now();
-      // William respondeu pelo celular: o robô fica quieto naquela conversa por 2h
+      // William respondeu pelo celular: o robô fica quieto naquela conversa por 10 min (cada resposta dele renova)
       if (b.deMim) {
-        await pool.query('INSERT INTO robo_admin_sessao (telefone, pausado_ate, atualizado_em) VALUES ($1,$2,$3) ON CONFLICT (telefone) DO UPDATE SET pausado_ate=GREATEST(robo_admin_sessao.pausado_ate, EXCLUDED.pausado_ate), atualizado_em=EXCLUDED.atualizado_em', [tel, agora + PAUSA_RESPOSTA_MS, agora]);
+        await pool.query('INSERT INTO robo_admin_sessao (telefone, pausado_ate, atualizado_em) VALUES ($1,$2,$3) ON CONFLICT (telefone) DO UPDATE SET pausado_ate=EXCLUDED.pausado_ate, atualizado_em=EXCLUDED.atualizado_em', [tel, agora + PAUSA_RESPOSTA_MS, agora]);
         return res.json({ respostas: [] });
       }
       await fdAberto(); // atualiza o estado do Flash Drop (pra avisar o horario das entregas)
