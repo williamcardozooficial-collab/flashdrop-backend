@@ -1754,7 +1754,7 @@ app.put('/orders/:id', async (req, res) => {
           if (lojaRes.rows.length > 0) lojaNome = lojaRes.rows[0].name;
         }
         lojaNome = lojaNome || order.loja_user;
-        const pagLabel = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PIX',pix_direto:'PIX'}[order.tipo_pagamento] || order.tipo_pagamento || '-');
+        const pagLabel = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PAG online',pix_direto:'PAG online'}[order.tipo_pagamento] || order.tipo_pagamento || '-');
         const precisaSaldoTg = order.tipo_pagamento === 'dinheiro';
         const saldoNecessarioTg = precisaSaldoTg ? (parseFloat(order.valor_pedido||0) + parseFloat(order.comissao||0)).toFixed(2) : '';
         const linhaSaldoTg = precisaSaldoTg ? `\n\n💰 Precisa cobrar o cliente: Sim\n💳 Saldo necessário para aceitar: R$ ${saldoNecessarioTg}` : '';
@@ -1786,7 +1786,7 @@ Motoboy ganha: R$ ${parseFloat(order.valor_motoboy).toFixed(2)}
           const botSecretGroup = process.env.BOT_SECRET;
           if (botUrlGroup && botSecretGroup) {
             let lojaNomeGroup = _txtPuro(order.loja_name || order.loja_user);
-            const pagLabelGroup = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PIX',pix_direto:'PIX'}[order.tipo_pagamento] || order.tipo_pagamento || '-');
+            const pagLabelGroup = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PAG online',pix_direto:'PAG online'}[order.tipo_pagamento] || order.tipo_pagamento || '-');
             const precisaSaldoGrp = order.tipo_pagamento === 'dinheiro';
             const saldoNecessarioGrp = precisaSaldoGrp ? (parseFloat(order.valor_pedido||0) + parseFloat(order.comissao||0)).toFixed(2) : '';
             const linhaSaldoGrp = precisaSaldoGrp ? ('\n\n💰 Precisa cobrar o cliente: Sim\n💳 Saldo necessário para aceitar: R$ ' + saldoNecessarioGrp) : '';
@@ -3069,7 +3069,7 @@ async function checkLateArrivals() {
               { message: msgGroupRepost, mentionAll: process.env.GRUPO_MARCAR_TODOS === '1' },
               { headers: { 'x-bot-secret': botSecretGroupRepost } }
             ).catch(e => console.error('[BOT] Erro msg grupo repost:', e.message));
-            const pagLabelRepost = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PIX',pix_direto:'PIX'}[order.tipo_pagamento] || order.tipo_pagamento || '-');
+            const pagLabelRepost = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PAG online',pix_direto:'PAG online'}[order.tipo_pagamento] || order.tipo_pagamento || '-');
             const bairroColetaRepost2 = order.bairro_coleta || (() => { try { const ec = typeof order.endereco_coleta === 'string' ? JSON.parse(order.endereco_coleta) : order.endereco_coleta; return ec.bairro || ''; } catch(e) { return ''; } })();
             const msgGroupRepost2 = '⏰ Pedido Disponível Novamente!\n' +
               '📦 Pedido #' + order.id + ' — ' + lojaRepostNome + '\n' +
@@ -3101,7 +3101,7 @@ app.post('/orders/:id/launch', async (req, res) => {
         if (lr.rows.length > 0) lojaNome = lr.rows[0].name;
       }
       lojaNome = lojaNome || pedido.loja_user;
-      const pagLabel = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PIX',pix_direto:'PIX'}[pedido.tipo_pagamento] || pedido.tipo_pagamento || '-');
+      const pagLabel = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PAG online',pix_direto:'PAG online'}[pedido.tipo_pagamento] || pedido.tipo_pagamento || '-');
       const msgLancado = `Pedido #${pedido.id} DISPONIVEL AGORA!\n\nLoja: ${lojaNome}\nPagamento: ${pagLabel}\nMotoboy ganha: R$ ${parseFloat(pedido.valor_motoboy).toFixed(2)}\nDistancia: ${pedido.distancia} km\n\nPedido pronto! Aceite agora.`;
       const groupId = process.env.TELEGRAM_GROUP_ID;
       if (groupId) bot.sendMessage(groupId, msgLancado).catch(() => {});
@@ -3114,7 +3114,7 @@ app.post('/orders/:id/launch', async (req, res) => {
         const botSecretGroupL = process.env.BOT_SECRET;
         if (botUrlGroupL && botSecretGroupL) {
           let lojaNomePend = _txtPuro(pedido.loja_name || pedido.loja_user);
-          const pagLabelPend = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PIX',pix_direto:'PIX'}[pedido.tipo_pagamento] || pedido.tipo_pagamento || '-');
+          const pagLabelPend = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PAG online',pix_direto:'PAG online'}[pedido.tipo_pagamento] || pedido.tipo_pagamento || '-');
           const msgGroupPend = '\uD83D\uDEF5 Pedido Dispon\u00EDvel!\n' +
             '\uD83D\uDCE6 Pedido #' + pedido.id + ' \u2014 ' + lojaNomePend + '\n' +
             '\uD83D\uDCCD Coleta: ' + _bairroColeta(pedido) + '\n' +
@@ -3505,7 +3505,7 @@ async function checkAndLaunchOrders() {
           if (lr.rows.length > 0) lojaNome = lr.rows[0].name;
         }
         lojaNome = lojaNome || pedido.loja_user;
-        const pagLabel = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PIX',pix_direto:'PIX'}[pedido.tipo_pagamento] || pedido.tipo_pagamento || '-');
+        const pagLabel = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PAG online',pix_direto:'PAG online'}[pedido.tipo_pagamento] || pedido.tipo_pagamento || '-');
         const msgAuto = `Pedido #${pedido.id} DISPONIVEL - Lancamento Automatico!\n\nLoja: ${lojaNome}\nPagamento: ${pagLabel}\nMotoboy ganha: R$ ${parseFloat(pedido.valor_motoboy).toFixed(2)}\nDistancia: ${pedido.distancia} km\n\nTimer expirou - pedido agora no sistema!`;
         const groupId = process.env.TELEGRAM_GROUP_ID;
         if (groupId) bot.sendMessage(groupId, msgAuto).catch(() => {});
@@ -3519,7 +3519,7 @@ async function checkAndLaunchOrders() {
             const botSecretGroupA = process.env.BOT_SECRET;
             if (botUrlGroupA && botSecretGroupA) {
               let lojaNomeAuto = _txtPuro(pedido.loja_name || pedido.loja_user);
-              const pagLabelAuto = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PIX',pix_direto:'PIX'}[pedido.tipo_pagamento] || pedido.tipo_pagamento || '-');
+              const pagLabelAuto = ({dinheiro:'Dinheiro',maquina:'Maquina',pix:'PAG online',pix_direto:'PAG online'}[pedido.tipo_pagamento] || pedido.tipo_pagamento || '-');
               const msgGroupAuto = '\uD83D\uDEF5 Pedido Dispon\u00EDvel!\n' +
                 '\uD83D\uDCE6 Pedido #' + pedido.id + ' \u2014 ' + lojaNomeAuto + '\n' +
                 '\uD83D\uDCCD Coleta: ' + _bairroColeta(pedido) + '\n' +
