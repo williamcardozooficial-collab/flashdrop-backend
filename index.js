@@ -765,9 +765,11 @@ function _descPenalidade(p) { if (!p) return ''; const min = Math.round(p.duraca
 // === INATIVIDADE DE CLIENTES DA LOJA ===
 // clientes_loja.contador_desde (ms): ultimo pedido ENTREGUE do cliente na loja ou, se nunca teve, o cadastro.
 // Clientes que ja existiam quando a regra entrou comecaram a contar no dia da migracao.
-// Com 365 dias o cliente entra em aviso (30 dias para exclusao); com 395 dias e excluido pelo job diario.
-const CLIENTE_DIAS_AVISO = 365;
-const CLIENTE_DIAS_EXCLUSAO = 395;
+// Regra do William (10/12/2026): bateu X dias sem pedido, o cliente e excluido pelo job diario, sem aviso pra loja.
+// Ate 31/12/2026: 150 dias. A partir de 01/01/2027: 90 dias (ja combinado com ele).
+// (Pendente pra semana que vem: loja com o premium das mensagens pros clientes guarda os clientes por ate 1 ano.)
+const CLIENTE_DIAS_AVISO = Infinity; // sem aviso
+function _clienteDiasExclusao() { return _hojeSP() >= '2027-01-01' ? 90 : 150; }
 // Dias de calendario (America/Sao_Paulo) entre a data de ms e hoje
 function _diasDesdeSP(ms) {
   const v = parseInt(ms);
@@ -776,17 +778,17 @@ function _diasDesdeSP(ms) {
   const dias = Math.round((Date.parse(_hojeSP() + 'T00:00:00Z') - Date.parse(desde + 'T00:00:00Z')) / 86400000);
   return dias < 0 ? 0 : dias;
 }
-function _diasParaExclusaoCliente(dias) { return (dias !== null && dias >= CLIENTE_DIAS_AVISO) ? (CLIENTE_DIAS_EXCLUSAO - dias) : null; }
+function _diasParaExclusaoCliente(dias) { return (dias !== null && dias >= CLIENTE_DIAS_AVISO) ? (_clienteDiasExclusao() - dias) : null; }
 // Exclui so o cadastro do cliente (clientes_loja); pedidos/historico nao sao apagados
 async function excluirClientesInativos() {
   try {
     // Pre-filtro por tempo corrido; a conta exata em dias de calendario (SP) e feita abaixo
-    const limiteMs = Date.now() - (CLIENTE_DIAS_EXCLUSAO - 1) * 86400000;
+    const limiteMs = Date.now() - (_clienteDiasExclusao() - 1) * 86400000;
     const r = await pool.query('SELECT id, loja_id, codigo, nome, contador_desde FROM clientes_loja WHERE contador_desde IS NOT NULL AND contador_desde < $1', [limiteMs]);
     let excluidos = 0;
     for (const c of r.rows) {
       const dias = _diasDesdeSP(c.contador_desde);
-      if (dias === null || dias < CLIENTE_DIAS_EXCLUSAO) continue;
+      if (dias === null || dias < _clienteDiasExclusao()) continue;
       // contador_desde no WHERE: se um pedido for entregue no meio do job, o cliente nao e excluido
       const del = await pool.query('DELETE FROM clientes_loja WHERE id=$1 AND contador_desde=$2', [c.id, c.contador_desde]);
       if (del.rowCount > 0) { excluidos++; console.log('[JOB] Cliente excluido por inatividade: id=' + c.id + ' loja_id=' + c.loja_id + ' codigo=' + c.codigo + ' nome=' + c.nome + ' dias=' + dias); }
