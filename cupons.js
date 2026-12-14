@@ -17,7 +17,10 @@ module.exports = function instalarCupons(ctx) {
       `CREATE TABLE IF NOT EXISTS cupons_uso (id SERIAL PRIMARY KEY, cupom_id INTEGER NOT NULL, loja_id INTEGER NOT NULL,
          order_id INTEGER, telefone VARCHAR(20), desconto DECIMAL DEFAULT 0, created_at TIMESTAMP DEFAULT NOW())`,
       'ALTER TABLE orders ADD COLUMN IF NOT EXISTS cupom_codigo VARCHAR(30)',
-      'ALTER TABLE cupons_loja ADD COLUMN IF NOT EXISTS desconto_maximo DECIMAL'
+      'ALTER TABLE cupons_loja ADD COLUMN IF NOT EXISTS desconto_maximo DECIMAL',
+      // Cupom pessoal (prêmio da campanha "Compre e ganhe", mandado pelo robô): só o celular dono usa, uma vez
+      'ALTER TABLE cupons_loja ADD COLUMN IF NOT EXISTS telefone_dono VARCHAR(8)',
+      'ALTER TABLE cupons_loja ADD COLUMN IF NOT EXISTS campanha_id INTEGER'
     ];
     for (const q of qs) { try { await pool.query(q); } catch (e) { console.error('[CUPOM] tabela:', e.message); } }
   })();
@@ -36,6 +39,10 @@ module.exports = function instalarCupons(ctx) {
     if (!(await roboLigado(lojaId))) return { ok: false, motivo: MSG_ROBO_OFF, robo_off: true };
     const c = (await pool.query('SELECT * FROM cupons_loja WHERE loja_id=$1 AND UPPER(codigo)=$2', [lojaId, cod])).rows[0];
     if (!c || !c.ativo) return { ok: false, motivo: 'Cupom inválido.' };
+    if (c.telefone_dono) {
+      if (fim8(telefone).length !== 8) return { ok: false, motivo: 'Digite seu celular antes de usar esse cupom.' };
+      if (fim8(telefone) !== c.telefone_dono) return { ok: false, motivo: 'Esse cupom é de outro cliente.' };
+    }
     if (c.validade) { const v = new Date(c.validade).toISOString().slice(0, 10); if (hojeSP() > v) return { ok: false, motivo: 'Esse cupom venceu.' }; }
     if (c.limite_total && (parseInt(c.usos, 10) || 0) >= parseInt(c.limite_total, 10)) return { ok: false, motivo: 'Esse cupom já foi usado o máximo de vezes.' };
     const sub = r2(subtotal);
@@ -55,6 +62,7 @@ module.exports = function instalarCupons(ctx) {
   async function registrarUso(pedido, d) {
     try {
       const cod = limparCodigo(d && d.cupom_codigo); if (!cod || !pedido) return;
+      if (!/^cardapio/.test(String(d.plataforma || ''))) return; // só pedido do cardápio ou do robô (nunca o lançado na mão)
       const loja = (await pool.query("SELECT id FROM users WHERE username=$1 AND role='loja'", [pedido.loja_user])).rows[0]; if (!loja) return;
       const subtotal = r2((parseFloat(d.valor_pedido) || 0) + (parseFloat(d.desconto_promocao) || 0) - (parseFloat(d.cashback_usado) || 0));
       const a = await avaliar(loja.id, cod, subtotal, d.telefone_cliente);
@@ -82,7 +90,7 @@ module.exports = function instalarCupons(ctx) {
   }
   app.get('/loja-cupons', async (req, res) => {
     const lj = lojaDe(req, res); if (!lj) return; await pronto;
-    try { res.json((await pool.query('SELECT * FROM cupons_loja WHERE loja_id=$1 ORDER BY ativo DESC, created_at DESC', [lj.id])).rows); }
+    try { res.json((await pool.query('SELECT * FROM cupons_loja WHERE loja_id=$1 AND campanha_id IS NULL ORDER BY ativo DESC, created_at DESC', [lj.id])).rows); }
     catch (e) { res.status(500).json({ error: e.message }); }
   });
   app.post('/loja-cupons', async (req, res) => {
@@ -124,5 +132,31 @@ module.exports = function instalarCupons(ctx) {
     catch (e) { res.status(500).json({ ok: false, motivo: 'Não consegui conferir o cupom agora.' }); }
   });
 
-  return { pronto, avaliar, registrarUso, limparCodigo };
+  // Cria um cupom pessoal (prêmio de campanha). Devolve o código.
+  async function criarPessoal(o) {
+    await pronto;
+    const pre = limparCodigo(o.prefixo || 'CUPOM').slice(0, 8) || 'CUPOM';
+    const letras = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    for (let k = 0; k < 6; k++) {
+      let cod = pre; for (let i = 0; i < 4; i++) cod += letras[Math.floor(Math.random() * letras.length)];
+      try {
+        const r = await pool.query(`INSERT INTO cupons_loja (loja_id,codigo,tipo,valor,desconto_maximo,pedido_minimo,validade,limite_total,limite_por_cliente,ativo,telefone_dono,campanha_id)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,1,1,true,$8,$9) RETURNING codigo`, [o.lojaId, cod, o.tipo === 'percentual' ? 'percentual' : 'valor', r2(o.valor), o.desconto_maximo || null,
+          Math.max(0, r2(o.pedido_minimo)), o.validade, fim8(o.telefone), o.campanhaId || null]);
+        return r.rows[0].codigo;
+      } catch (e) { if (e.code !== '23505') throw e; }
+    }
+    throw new Error('não consegui gerar o código');
+  }
+  // Tem algum cupom que esse cliente poderia usar? (pro robô saber se pergunta)
+  async function temCupomPara(lojaId, telefone) {
+    await pronto;
+    try {
+      const r = await pool.query(`SELECT 1 FROM cupons_loja WHERE loja_id=$1 AND ativo AND (validade IS NULL OR validade >= $2::date)
+        AND (limite_total IS NULL OR usos < limite_total) AND (telefone_dono IS NULL OR telefone_dono=$3) LIMIT 1`, [lojaId, hojeSP(), fim8(telefone)]);
+      return r.rows.length > 0;
+    } catch (e) { return false; }
+  }
+
+  return { pronto, avaliar, registrarUso, limparCodigo, criarPessoal, temCupomPara };
 };

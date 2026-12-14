@@ -52,16 +52,19 @@ module.exports = function ({ app, pool, tokenDe }) {
   async function disponivel(lojaRef, tel) {
     await pronto;
     const l = await lojaPor(lojaRef); if (!l) return { ativo: false, saldo: 0 };
-    const c = cfg(l); if (!vale(c)) return { ativo: false, saldo: 0, robo_off: c.ativo && !c.robo_ligado };
+    const c = cfg(l); if (!c.robo_ligado) return { ativo: false, saldo: 0, robo_off: c.ativo };
+    // Saldo (do cashback ou de prêmio de campanha) dá pra usar com o robô ligado, mesmo com o cashback normal desligado
     const s = await saldoDe(l.id, tel);
-    return { ativo: true, tipo: c.tipo, pct: c.pct, valor: c.valor, max: c.max, saldo: s.saldo, expira: s.expira };
+    if (!vale(c)) return s.saldo > 0 ? { ativo: true, da_cashback: false, saldo: s.saldo, expira: s.expira } : { ativo: false, saldo: 0 };
+    return { ativo: true, da_cashback: true, tipo: c.tipo, pct: c.pct, valor: c.valor, max: c.max, saldo: s.saldo, expira: s.expira };
   }
 
   async function mover(lojaId, tel, valor, dias) {
     const t8 = tel8De(tel);
     const atual = await saldoDe(lojaId, tel);
     const novo = r2(Math.max(0, atual.saldo + valor));
-    const expira = valor > 0 ? new Date(Date.now() + dias * 86400000) : (atual.expira || new Date());
+    const novaExp = new Date(Date.now() + dias * 86400000);
+    const expira = valor > 0 ? (atual.expira && new Date(atual.expira) > novaExp ? new Date(atual.expira) : novaExp) : (atual.expira || new Date());
     await pool.query(`INSERT INTO cashback_saldo (loja_id, tel8, telefone, saldo, expira) VALUES ($1,$2,$3,$4,$5)
       ON CONFLICT (loja_id, tel8) DO UPDATE SET saldo=EXCLUDED.saldo, expira=EXCLUDED.expira, telefone=EXCLUDED.telefone`, [lojaId, t8, String(tel || ''), novo, expira]);
   }
@@ -70,16 +73,18 @@ module.exports = function ({ app, pool, tokenDe }) {
   async function creditar(order) {
     try {
       await pronto;
-      if (!order || tel8De(order.telefone_cliente).length < 8) return;
+      if (!order || tel8De(order.telefone_cliente).length < 8) return 0;
+      if (!(/^cardapio/.test(String(order.plataforma || '')) || order.so_cardapio)) return 0; // só pedido do cardápio ou do robô
       const l = await lojaPor(order.loja_user, true); const c = cfg(l);
-      if (!l || !vale(c)) return;
+      if (!l || !vale(c)) return 0;
       const valor = ganho(c, order.valor_pedido);
-      if (valor <= 0) return;
+      if (valor <= 0) return 0;
       const ins = await pool.query("INSERT INTO cashback_mov (loja_id, tel8, order_id, tipo, valor) VALUES ($1,$2,$3,'credito',$4) ON CONFLICT DO NOTHING RETURNING id",
         [l.id, tel8De(order.telefone_cliente), order.id, valor]);
-      if (!ins.rows.length) return;
+      if (!ins.rows.length) return 0;
       await mover(l.id, order.telefone_cliente, valor, c.dias);
-    } catch (e) { console.error('[CASHBACK] creditar:', e.message); }
+      return valor;
+    } catch (e) { console.error('[CASHBACK] creditar:', e.message); return 0; }
   }
 
   // Pedido criado usando cashback: desconta do saldo (nunca mais que o saldo)
@@ -87,7 +92,8 @@ module.exports = function ({ app, pool, tokenDe }) {
     try {
       await pronto;
       const pedidoV = r2(d && d.cashback_usado); if (pedidoV <= 0 || !pedido) return;
-      const l = await lojaPor(pedido.loja_user, true); if (!l || !vale(cfg(l))) return;
+      if (!/^cardapio/.test(String(d.plataforma || ''))) return; // só pedido do cardápio ou do robô
+      const l = await lojaPor(pedido.loja_user, true); if (!l || !cfg(l).robo_ligado) return;
       const s = await saldoDe(l.id, pedido.telefone_cliente);
       const valor = r2(Math.min(pedidoV, s.saldo)); if (valor <= 0) return;
       const ins = await pool.query("INSERT INTO cashback_mov (loja_id, tel8, order_id, tipo, valor) VALUES ($1,$2,$3,'uso',$4) ON CONFLICT DO NOTHING RETURNING id",
@@ -147,5 +153,15 @@ module.exports = function ({ app, pool, tokenDe }) {
     catch (e) { res.json({ ativo: false, saldo: 0 }); }
   });
 
-  return { pronto, disponivel, creditar, usar, estornar };
+  // Prêmio de campanha: credita um valor que vale 'dias' (uma vez por pedido). Vale mesmo com o cashback normal desligado.
+  async function creditarExtra(lojaId, tel, valor, dias, orderId) {
+    await pronto;
+    valor = r2(valor); if (valor <= 0 || tel8De(tel).length < 8) return 0;
+    const ins = await pool.query("INSERT INTO cashback_mov (loja_id, tel8, order_id, tipo, valor) VALUES ($1,$2,$3,'campanha',$4) ON CONFLICT DO NOTHING RETURNING id", [lojaId, tel8De(tel), orderId || null, valor]);
+    if (!ins.rows.length) return 0;
+    await mover(lojaId, tel, valor, dias);
+    return valor;
+  }
+
+  return { pronto, disponivel, creditar, usar, estornar, creditarExtra };
 };

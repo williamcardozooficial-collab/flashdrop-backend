@@ -43,7 +43,7 @@ axios.interceptors.request.use((cfg) => {
 let _avisosLog = null; // registro dos avisos do WhatsApp do sistema (avisos_log.js)
 let _avisoLoja = null; // Avisos pro WhatsApp da loja: pedido novo e lembrete de encomenda (avisos_loja.js)
 let _minimos = null; // Pedido minimo e quantidade minima (minimos.js)
-let _cupons = null; let _carrinhos = null; let _cashback = null; let _lucro = null; // Cupons de desconto da loja (cupons.js)
+let _cupons = null; let _carrinhos = null; let _cashback = null; let _lucro = null; let _campanhas = null; // Cupons de desconto da loja (cupons.js)
 let _agend = null; // Tempo de preparo e pedidos agendados (agendamento.js)
 
 // Registra um evento de aceite/cancelamento/timeout de motoboy num pedido, para
@@ -1861,7 +1861,16 @@ Motoboy ganha: R$ ${parseFloat(order.valor_motoboy).toFixed(2)}
       try { await pool.query("UPDATE clientes_loja SET contador_desde=$1 WHERE loja_id IN (SELECT id FROM users WHERE username=$2) AND regexp_replace(celular,'[^0-9]','','g')=regexp_replace($3,'[^0-9]','','g')", [Date.now(), order.loja_user, order.telefone_cliente]); } catch(eCliInat) { console.error('[CLIENTE_INATIVIDADE] Erro:', eCliInat.message); }
     }
 
-    if (_cashback && order && fields.status === 'entregue') _cashback.creditar(order); // cliente ganha o cashback da loja
+    if (order && fields.status === 'entregue') (async () => { // cliente ganha o cashback da loja e o prêmio da campanha (avisos pelo robô)
+      try {
+        const ganhou = _cashback ? await _cashback.creditar(order) : 0;
+        if (ganhou > 0 && _atend && _atend.enviarAviso) {
+          const lj = (await pool.query('SELECT name FROM users WHERE username=$1', [order.loja_user])).rows[0] || {};
+          await _atend.enviarAviso(order.loja_user, order.telefone_cliente, '💰 Você ganhou *R$ ' + ganhou.toFixed(2).replace('.', ',') + ' de cashback* na *' + (lj.name || 'loja') + '* pra usar no próximo pedido. Obrigado pela compra! 😊');
+        }
+        if (_campanhas) await _campanhas.premiar(order);
+      } catch (eCb) { console.error('[CASHBACK/CAMPANHA]', eCb.message); }
+    })();
     if (_cashback && order && (fields.status === 'cancelado' || fields.status === 'retornado')) _cashback.estornar(order); // devolve cashback usado
     if (fields.status === 'entregue' && order.loja_user) {
       try { await pool.query('UPDATE users SET loja_total_entregues = loja_total_entregues + 1 WHERE username=$1', [order.loja_user]); } catch(eContadorEntregues) { console.error('[CONTADOR_ENTREGUES] Erro:', eContadorEntregues.message); } if (fields.status === 'entregue' && order.loja_user) { try { const lojaEmpRes = await pool.query('SELECT id FROM users WHERE username=$1', [order.loja_user]); if (lojaEmpRes.rows.length > 0) { const lojaIdEmp = lojaEmpRes.rows[0].id; if (await _descontoEmprestimoPermitido(order)) await _parcelaEmprestimoEntrega(lojaIdEmp, order); } } catch(eEmprestimoParcela) { console.error('[EMPRESTIMO_PARCELA] Erro:', eEmprestimoParcela.message); } }
@@ -2816,7 +2825,7 @@ app.post('/loja-promocoes/calcular-desconto', async (req, res) => {
     if (_cashback && telefone) {
       const cb = await _cashback.disponivel(loja_id, telefone);
       if (cb.ativo) {
-        cashInfo = { ativo: true, tipo: cb.tipo, pct: cb.pct, valor: cb.valor, max: cb.max, saldo: cb.saldo, usado: 0 };
+        cashInfo = { ativo: true, da_cashback: cb.da_cashback, tipo: cb.tipo, pct: cb.pct, valor: cb.valor, max: cb.max, saldo: cb.saldo, usado: 0 };
         if (req.body.usar_cashback && cb.saldo > 0) {
           const usado = Math.round(Math.min(cb.saldo, Math.max(0, (parseFloat(subtotal) || 0) - melhorDesconto)) * 100) / 100;
           if (usado > 0) {
@@ -5369,6 +5378,8 @@ require('./sugestao_cardapio')({ app, pool, tokenDe: _tokenDe });
 _carrinhos = require('./carrinho_abandonado')({ app, pool, tokenDe: _tokenDe });
 _cashback = require('./cashback')({ app, pool, tokenDe: _tokenDe });
 _lucro = require('./lucro')({ app, pool, tokenDe: _tokenDe });
+// Campanha "Compre e ganhe": o prêmio vai pelo robô da loja (_atend é criado mais abaixo)
+_campanhas = require('./campanhas')({ app, pool, tokenDe: _tokenDe, cupons: _cupons, cashback: _cashback, enviarAviso: (l, t, m) => (_atend && _atend.enviarAviso ? _atend.enviarAviso(l, t, m) : false) });
 require('./wpp_sistema')({ app, axios, adminDe: _adminDe });
 _avisosLog = require('./avisos_log')({ app, pool, axios, adminDe: _adminDe });
 try { require('./limpeza_pedidos')({ app, pool, adminDe: _adminDe }); } catch (e) { console.error('[LIMPEZA PEDIDOS] não carregou:', e.message); }

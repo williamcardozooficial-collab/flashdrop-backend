@@ -625,6 +625,27 @@ module.exports = function instalarAtendente(ctx) {
       await fecharAtendimento(x.loja_id, x.telefone, null);
     }
   }
+  // ---------- AVISO DO ROBO (premio de campanha, cashback ganho): uma mensagem pro cliente ----------
+  // So com o robo ligado. Cobra R$ 0,07 (fora do teste); sem saldo nao manda. Lanca no extrato junto do atendimento.
+  async function enviarAviso(lojaRef, telefone, texto) {
+    try {
+      if (!ctx.lojaBotUrl) return false;
+      const loja = await dadosLoja(lojaRef); if (!loja || !loja.atend_ativo) return false;
+      const tel = telBR(telefone); if (tel.length < 10) return false;
+      const st = estadoLoja(loja);
+      if (!st.em_teste) {
+        const bloq = await Promise.resolve(saldoBloqueadoLoja(loja.username)).then((v) => parseFloat(v) || 0).catch(() => 0);
+        const deb = await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2 AND COALESCE(credit,0) - $3 >= $1 RETURNING credit', [PRECO_MSG, loja.id, bloq]);
+        if (!deb.rows.length) return false;
+        await pool.query(`INSERT INTO atend_sessao (loja_id, telefone, estado, atualizado_em, acum_valor, acum_msgs, acum_inicio) VALUES ($1,$2,'{"etapa":"fim"}',$3,$4,1,$3)
+          ON CONFLICT (loja_id, telefone) DO UPDATE SET acum_valor=COALESCE(atend_sessao.acum_valor,0)+$4, acum_msgs=COALESCE(atend_sessao.acum_msgs,0)+1, acum_inicio=COALESCE(atend_sessao.acum_inicio,$3)`,
+          [loja.id, tel, Date.now(), PRECO_MSG]);
+      }
+      await axios.post(ctx.lojaBotUrl + '/api/send-message', { lojaId: String(loja.username), phone: tel, message: texto }, { headers: { 'x-bot-secret': lojaBotSecret }, timeout: 30000 });
+      return true;
+    } catch (e) { console.error('[ATENDENTE] aviso ' + telefone + ':', e.message); return false; }
+  }
+
   // ---------- CARRINHO ABANDONADO NO CARDAPIO: o robo avisa o cliente e continua o pedido ----------
   // So lojas com o robo ligado e online. Uma vez por carrinho. Nao avisa quem esta conversando com o robo
   // ou com a loja. Cobra como mensagem do robo (fora do teste); sem saldo, nao avisa.
@@ -1034,13 +1055,27 @@ module.exports = function instalarAtendente(ctx) {
         if (f.indisponivel) { diz('Essa forma não está disponível agora 😕 Escolha outra.'); diz(await msgPag(loja, est)); return; }
         est.pag = f.id;
         if (f.id === 'dinheiro') { est.etapa = 'troco'; diz('💵 Vai precisar de troco? Responda *pra quanto* (ex: 100) ou 0️⃣ se não precisa.\n\n' + AVISO_PAG.dinheiro); return; }
-        return irResumo(loja, est, diz);
+        return antesResumo(loja, tel, est, diz);
       }
       case 'troco': {
         const v = parseFloat(String(t).replace(/[^\d,.]/g, '').replace(',', '.'));
         est.troco = /^\s*0\s*$/.test(t) || isNaN(v) ? null : r2(v);
-        return irResumo(loja, est, diz);
+        return antesResumo(loja, tel, est, diz);
       }
+      case 'cupom': {
+        // Cupom (só com o robô ligado; desconto só nos produtos)
+        if (/^\s*(0|n|n[aã]o|nao tenho|não tenho|sem cupom|pular)\s*[.!]?\s*$/i.test(t)) { est.cupom = null; return antesResumo(loja, tel, est, diz); }
+        const cod = String(t || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 30);
+        if (!cod) { diz('Digite o código do cupom ou 0️⃣ pra seguir sem cupom.'); return; }
+        const subPromo = est.carrinho.reduce((a, i) => a + (i.valido_promocao !== false ? valL(i) : 0), 0);
+        let v = null; try { v = (await axios.post(urlInterna + '/cupons/validar', { loja_id: loja.id, codigo: cod, subtotal: subPromo, telefone: tel }, { timeout: 8000 })).data; } catch (e) {}
+        if (!v || !v.ok) { diz('😕 ' + ((v && v.motivo) || 'Não consegui conferir esse cupom.') + '\nDigite outro código ou 0️⃣ pra seguir sem cupom.'); return; }
+        est.cupom = v.cupom.codigo; diz('✅ Cupom *' + v.cupom.codigo + '* aceito: -' + reais(v.desconto) + ' nos produtos.');
+        return antesResumo(loja, tel, est, diz);
+      }
+      case 'usar_cb':
+        if (x === 1 || x === 2) { est.usarCb = x === 1; est.cbFeito = true; return antesResumo(loja, tel, est, diz); }
+        naoEntendi(); diz(est.cbTxt || ''); return;
       case 'resumo':
         if (x === 1) return confirmar(loja, tel, est, diz, pausar);
         if (x === 2) { est.etapa = 'carrinho'; diz(msgCarrinho(est.carrinho)); return; }
@@ -1242,15 +1277,40 @@ module.exports = function instalarAtendente(ctx) {
     est.teleBase = await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: 'dinheiro' });
     est.etapa = 'pag'; diz(await msgPag(loja, est));
   }
+  // Antes do resumo: pergunta o cupom (se a loja tem cupom que ele pode usar) e oferece o cashback (se tem saldo)
+  async function antesResumo(loja, tel, est, diz) {
+    est.telCli = tel;
+    if (!est.cupomFeito) {
+      est.cupomFeito = true;
+      let tem = false;
+      try { tem = (await pool.query(`SELECT 1 FROM cupons_loja WHERE loja_id=$1 AND ativo AND (validade IS NULL OR validade >= (NOW() - interval '3 hours')::date)
+        AND (limite_total IS NULL OR usos < limite_total) AND (telefone_dono IS NULL OR telefone_dono=$2) LIMIT 1`, [loja.id, String(tel).slice(-8)])).rows.length > 0; } catch (e) {}
+      if (tem) { est.etapa = 'cupom'; diz('🎟️ Tem *cupom de desconto*? Digite o código.\nSe não tiver, responda 0️⃣'); return; }
+    }
+    if (!est.cbFeito) {
+      est.cbFeito = true;
+      let cb = null; try { cb = (await axios.post(urlInterna + '/cashback/saldo', { loja_id: loja.id, telefone: tel }, { timeout: 8000 })).data; } catch (e) {}
+      if (cb && cb.ativo && cb.saldo > 0) {
+        est.cbTxt = '💰 Você tem *' + reais(cb.saldo) + ' de cashback* nesta loja.\nUsar neste pedido (desconto nos produtos)?\n' + n(1) + 'Sim, usar\n' + n(2) + 'Não, guardar pra depois';
+        est.etapa = 'usar_cb'; diz(est.cbTxt); return;
+      }
+      est.usarCb = false;
+    }
+    return irResumo(loja, est, diz);
+  }
   async function irResumo(loja, est, diz) {
     est.tele = est.fechado ? (est.teleBase || 0) : await calcTele({ loja_user: loja.username, distancia: est.km, entrega_lat: est.end.lat, entrega_lng: est.end.lng, tipo_pagamento: est.pag });
     const sub = totalItens(est.carrinho); const subPromo = est.carrinho.reduce((s, i) => s + (i.valido_promocao !== false ? valL(i) : 0), 0);
-    est.desconto = 0; est.promo = null;
-    try { const r = await axios.post(urlInterna + '/loja-promocoes/calcular-desconto', { loja_id: loja.id, subtotal: subPromo, forma_pagamento: est.pag, valor_frete: est.tele }, { timeout: 8000 }); est.desconto = r2(r.data && r.data.desconto); est.promo = r.data && r.data.promo ? r.data.promo.nome : null; } catch (e) {}
+    est.desconto = 0; est.promo = null; est.cupomCod = null; est.cbUsado = 0;
+    try {
+      const r = await axios.post(urlInterna + '/loja-promocoes/calcular-desconto', { loja_id: loja.id, subtotal: subPromo, forma_pagamento: est.pag, valor_frete: est.tele, cupom: est.cupom || null, telefone: est.telCli || null, usar_cashback: !!est.usarCb }, { timeout: 8000 });
+      est.desconto = r2(r.data && r.data.desconto); est.promo = r.data && r.data.promo ? r.data.promo.nome : null;
+      est.cupomCod = (r.data && r.data.promo && r.data.promo.cupom) || null; est.cbUsado = r2(r.data && r.data.cashback && r.data.cashback.usado);
+    } catch (e) {}
     est.produtos = r2(Math.max(0, sub - est.desconto));
     const total = r2(est.produtos + est.tele);
     est.resumoTxt = '📝 *Resumo do pedido*\n\n' + linhasCarrinho(est.carrinho) + '\n\n' +
-      (est.desconto > 0 ? '🎉 Promoção' + (est.promo ? ' ' + est.promo : '') + ': -' + reais(est.desconto) + '\n' : '') +
+      (est.desconto > 0 ? '🎉 ' + (/^(Cupom|Cashback)/.test(est.promo || '') ? '' : 'Promoção ') + (est.promo || '') + ': -' + reais(est.desconto) + '\n' : '') +
       'Produtos: ' + reais(est.produtos) + '\n🛵 Entrega: ' + (est.fechado && est.semValorEntrega ? 'a loja vai te informar' : reais(est.tele)) + (est.pag === 'cartao_credito' || est.pag === 'cartao_debito' ? ' (ida e volta)' : '') + '\n*Total: ' + reais(total) + (est.fechado && est.semValorEntrega ? ' + entrega' : '') + '*\n\n' +
       (est.agendado_para ? '📅 *Entrega: ' + fmtAg(est.agendado_para) + '*\n' : '') + '👤 ' + (est.nome || '') + (est.receber && est.receber.tel ? '\n📞 Recebe: ' + est.receber.nome + ' – ' + telTxt(est.receber.tel) : '') + '\n📍 ' + textoEnd(est.end) + (est.end.ref ? '\n   Ref.: ' + est.end.ref : '') + '\n' +
       '💰 ' + (est.pag === 'combinar_loja' ? 'Forma de pagamento: combinar com a loja' : NOME_PAG[est.pag]) + (est.pag === 'dinheiro' && est.troco ? ' (troco pra ' + reais(est.troco) + ')' : '') + (AVISO_PAG[est.pag] && !est.fechado ? '\n' + AVISO_PAG[est.pag] : '') + '\n\n' +
@@ -1268,7 +1328,7 @@ module.exports = function instalarAtendente(ctx) {
       endereco_entrega: [e.rua, e.numero, e.bairro, e.cidade].filter(Boolean).join(', ') + (compEnt ? ' - ' + compEnt : ''),
       bairro_destino: e.bairro || null, nome_cliente: est.nome || 'Cliente WhatsApp', telefone_cliente: tel, cpf_cliente: null,
       cod_pedido: 'WA-' + Date.now().toString().slice(-6), cobrar_cliente: 'sim', valor_pedido: est.produtos, valor_produtos: est.produtos,
-      valor_taxa_entrega: est.tele, desconto_promocao: est.desconto || 0, nome_promocao: est.promo || null, distancia: est.km,
+      valor_taxa_entrega: est.tele, desconto_promocao: est.desconto || 0, nome_promocao: est.promo || null, cupom_codigo: est.cupomCod || undefined, cashback_usado: est.cbUsado || 0, distancia: est.km,
       agendado_para: est.agendado_para || undefined, produtos_ids: (est.carrinho || []).map((i) => i.id), produtos_qtd: (est.carrinho || []).reduce((o, i) => { if (i.id) o[i.id] = (o[i.id] || 0) + qtdL(i); return o; }, {}),
       tipo_pagamento: est.fechado ? 'combinar_loja' : est.pag, valor_total: est.tele, valor_motoboy: 0, comissao: 0, obs_coleta: 'Itens: ' + itens + obsPromo,
       obs_entrega_loja: obsEnt, plataforma: 'cardapio', entrega_tipo: 'loja', status: 'pendente', complemento_coleta: null,
@@ -1300,6 +1360,7 @@ module.exports = function instalarAtendente(ctx) {
       } else diz('💸 A loja vai te passar a chave Pix por aqui.');
     }
     try { await pool.query('UPDATE orders SET cobpix_enviada=true WHERE id=$1', [pedido.id]); } catch (e3) {} // ja confirmado aqui: o Premium de confirmacao nao manda de novo
+    est.cupomFeito = false; est.cbFeito = false; est.cupom = null; est.usarCb = false;
     est.etapa = 'fim'; est.carrinho = []; est.ultimoPedido = pedido.id; est.sugFeita = false; est.telConf = false; est.receber = null; est.agendado_para = null; est.agFeito = false;
     pausar('pedido_feito'); // depois do pedido (comprovante, duvidas) quem conversa e a loja
   }
@@ -1311,5 +1372,5 @@ module.exports = function instalarAtendente(ctx) {
     } catch (e) { console.error('[ATENDENTE] cobrança Pix pedido #' + pedidoId + ':', e.message); }
   }
 
-  return { processar, PRECO_MSG, fecharAtendimento, encerrarInativos, avisarCarrinhos, geo: { geocodificar, reverso, bairrosDaRua, kmRota, kmGoogle } };
+  return { processar, PRECO_MSG, fecharAtendimento, encerrarInativos, avisarCarrinhos, enviarAviso, geo: { geocodificar, reverso, bairrosDaRua, kmRota, kmGoogle } };
 };
