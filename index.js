@@ -43,7 +43,7 @@ axios.interceptors.request.use((cfg) => {
 let _avisosLog = null; // registro dos avisos do WhatsApp do sistema (avisos_log.js)
 let _avisoLoja = null; // Avisos pro WhatsApp da loja: pedido novo e lembrete de encomenda (avisos_loja.js)
 let _minimos = null; // Pedido minimo e quantidade minima (minimos.js)
-let _cupons = null; let _carrinhos = null; let _cashback = null; // Cupons de desconto da loja (cupons.js)
+let _cupons = null; let _carrinhos = null; let _cashback = null; let _lucro = null; // Cupons de desconto da loja (cupons.js)
 let _agend = null; // Tempo de preparo e pedidos agendados (agendamento.js)
 
 // Registra um evento de aceite/cancelamento/timeout de motoboy num pedido, para
@@ -1517,7 +1517,8 @@ app.post('/orders', async (req, res) => {
   const pedido = r.rows[0];
   if (_cupons && d.cupom_codigo) _cupons.registrarUso(pedido, d);
   if (_cashback && parseFloat(d.cashback_usado) > 0) _cashback.usar(pedido, d); // desconta o cashback usado (nunca mais que o saldo)
-  if (_carrinhos) _carrinhos.pedidoFeito(pedido); // tira o carrinho abandonado desse celular // conta o uso do cupom (confere de novo)
+  if (_carrinhos) _carrinhos.pedidoFeito(pedido);
+  if (_lucro) _lucro.registrarCusto(pedido, d); // guarda o custo dos produtos (relatório de lucro) // tira o carrinho abandonado desse celular // conta o uso do cupom (confere de novo)
   // Notifica loja e cliente via WhatsApp bot
   try {
     const botUrl = process.env.BOT_URL;
@@ -5367,6 +5368,7 @@ _cupons = require('./cupons')({ app, pool, tokenDe: _tokenDe });
 require('./sugestao_cardapio')({ app, pool, tokenDe: _tokenDe });
 _carrinhos = require('./carrinho_abandonado')({ app, pool, tokenDe: _tokenDe });
 _cashback = require('./cashback')({ app, pool, tokenDe: _tokenDe });
+_lucro = require('./lucro')({ app, pool, tokenDe: _tokenDe });
 require('./wpp_sistema')({ app, axios, adminDe: _adminDe });
 _avisosLog = require('./avisos_log')({ app, pool, axios, adminDe: _adminDe });
 try { require('./limpeza_pedidos')({ app, pool, adminDe: _adminDe }); } catch (e) { console.error('[LIMPEZA PEDIDOS] não carregou:', e.message); }
