@@ -5345,6 +5345,7 @@ _msgcli = require('./mensagens_clientes')({ app, pool, axios, tokenDe: _tokenDe,
 _agend = require('./agendamento')({ app, pool, tokenDe: _tokenDe });
 _minimos = require('./minimos')({ app, pool, tokenDe: _tokenDe });
 _cupons = require('./cupons')({ app, pool, tokenDe: _tokenDe });
+require('./sugestao_cardapio')({ app, pool, tokenDe: _tokenDe });
 require('./wpp_sistema')({ app, axios, adminDe: _adminDe });
 _avisosLog = require('./avisos_log')({ app, pool, axios, adminDe: _adminDe });
 try { require('./limpeza_pedidos')({ app, pool, adminDe: _adminDe }); } catch (e) { console.error('[LIMPEZA PEDIDOS] não carregou:', e.message); }
