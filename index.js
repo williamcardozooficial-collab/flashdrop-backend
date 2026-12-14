@@ -2816,7 +2816,7 @@ app.post('/loja-promocoes/calcular-desconto', async (req, res) => {
     if (_cashback && telefone) {
       const cb = await _cashback.disponivel(loja_id, telefone);
       if (cb.ativo) {
-        cashInfo = { ativo: true, pct: cb.pct, saldo: cb.saldo, usado: 0 };
+        cashInfo = { ativo: true, tipo: cb.tipo, pct: cb.pct, valor: cb.valor, max: cb.max, saldo: cb.saldo, usado: 0 };
         if (req.body.usar_cashback && cb.saldo > 0) {
           const usado = Math.round(Math.min(cb.saldo, Math.max(0, (parseFloat(subtotal) || 0) - melhorDesconto)) * 100) / 100;
           if (usado > 0) {

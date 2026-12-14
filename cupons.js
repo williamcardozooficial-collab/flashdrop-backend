@@ -6,6 +6,7 @@
 // O uso só conta quando o pedido é criado (POST /orders com cupom_codigo); o servidor confere o cupom de novo nessa hora.
 module.exports = function instalarCupons(ctx) {
   const { app, pool, tokenDe } = ctx;
+  const { roboLigado, MSG_ROBO_OFF } = require('./robo_ligado')(pool); // cupom só vale com o robô atendente ligado
   const pronto = (async () => {
     const qs = [
       `CREATE TABLE IF NOT EXISTS cupons_loja (id SERIAL PRIMARY KEY, loja_id INTEGER NOT NULL, codigo VARCHAR(30) NOT NULL,
@@ -15,7 +16,8 @@ module.exports = function instalarCupons(ctx) {
       'CREATE UNIQUE INDEX IF NOT EXISTS cupons_loja_codigo ON cupons_loja (loja_id, UPPER(codigo))',
       `CREATE TABLE IF NOT EXISTS cupons_uso (id SERIAL PRIMARY KEY, cupom_id INTEGER NOT NULL, loja_id INTEGER NOT NULL,
          order_id INTEGER, telefone VARCHAR(20), desconto DECIMAL DEFAULT 0, created_at TIMESTAMP DEFAULT NOW())`,
-      'ALTER TABLE orders ADD COLUMN IF NOT EXISTS cupom_codigo VARCHAR(30)'
+      'ALTER TABLE orders ADD COLUMN IF NOT EXISTS cupom_codigo VARCHAR(30)',
+      'ALTER TABLE cupons_loja ADD COLUMN IF NOT EXISTS desconto_maximo DECIMAL'
     ];
     for (const q of qs) { try { await pool.query(q); } catch (e) { console.error('[CUPOM] tabela:', e.message); } }
   })();
@@ -31,6 +33,7 @@ module.exports = function instalarCupons(ctx) {
     await pronto;
     const cod = limparCodigo(codigo);
     if (!cod) return { ok: false, motivo: 'Digite o código do cupom.' };
+    if (!(await roboLigado(lojaId))) return { ok: false, motivo: MSG_ROBO_OFF, robo_off: true };
     const c = (await pool.query('SELECT * FROM cupons_loja WHERE loja_id=$1 AND UPPER(codigo)=$2', [lojaId, cod])).rows[0];
     if (!c || !c.ativo) return { ok: false, motivo: 'Cupom inválido.' };
     if (c.validade) { const v = new Date(c.validade).toISOString().slice(0, 10); if (hojeSP() > v) return { ok: false, motivo: 'Esse cupom venceu.' }; }
@@ -42,6 +45,7 @@ module.exports = function instalarCupons(ctx) {
       if (u.rows[0].n >= parseInt(c.limite_por_cliente, 10)) return { ok: false, motivo: c.limite_por_cliente == 1 ? 'Tu já usaste esse cupom.' : 'Tu já usaste esse cupom o máximo de vezes.' };
     }
     let desconto = c.tipo === 'percentual' ? sub * (parseFloat(c.valor) || 0) / 100 : parseFloat(c.valor) || 0;
+    if (c.tipo === 'percentual' && parseFloat(c.desconto_maximo) > 0) desconto = Math.min(desconto, parseFloat(c.desconto_maximo)); // teto do desconto em %
     desconto = r2(Math.max(0, Math.min(desconto, sub))); // só nos produtos, nunca na tele
     if (desconto <= 0) return { ok: false, motivo: 'Esse cupom não dá desconto nesse pedido.' };
     return { ok: true, desconto, cupom: { id: c.id, codigo: c.codigo.toUpperCase(), tipo: c.tipo, valor: parseFloat(c.valor) } };
@@ -62,6 +66,7 @@ module.exports = function instalarCupons(ctx) {
   }
 
   // ---------- painel da loja ----------
+  const ROBO_PAINEL = '🔒 Cupons só funcionam com o Atendente no WhatsApp (robô) ligado. Ligue o robô na tela do 🤖 WhatsApp Bot.';
   function lojaDe(req, res) { const lj = tokenDe(req, 'loja'); if (!lj) { res.status(401).json({ error: 'Faça login de novo na loja.' }); return null; } return lj; }
   function dadosDe(b) {
     const codigo = limparCodigo(b.codigo);
@@ -72,7 +77,8 @@ module.exports = function instalarCupons(ctx) {
     if (tipo === 'percentual' && valor > 90) return { erro: 'O desconto em % vai até 90%.' };
     const validade = b.validade && /^\d{4}-\d{2}-\d{2}$/.test(b.validade) ? b.validade : null;
     const lt = parseInt(b.limite_total, 10), lc = parseInt(b.limite_por_cliente, 10);
-    return { codigo, tipo, valor, pedido_minimo: Math.max(0, r2(b.pedido_minimo)), validade, limite_total: lt > 0 ? lt : null, limite_por_cliente: lc > 0 ? lc : null, ativo: b.ativo !== false };
+    const dm = r2(b.desconto_maximo);
+    return { codigo, tipo, valor, desconto_maximo: tipo === 'percentual' && dm > 0 ? dm : null, pedido_minimo: Math.max(0, r2(b.pedido_minimo)), validade, limite_total: lt > 0 ? lt : null, limite_por_cliente: lc > 0 ? lc : null, ativo: b.ativo !== false };
   }
   app.get('/loja-cupons', async (req, res) => {
     const lj = lojaDe(req, res); if (!lj) return; await pronto;
@@ -81,24 +87,27 @@ module.exports = function instalarCupons(ctx) {
   });
   app.post('/loja-cupons', async (req, res) => {
     const lj = lojaDe(req, res); if (!lj) return; await pronto;
+    if (!(await roboLigado(lj.id))) return res.status(403).json({ error: ROBO_PAINEL, robo_off: true });
     const d = dadosDe(req.body || {}); if (d.erro) return res.status(400).json({ error: d.erro });
     try {
-      const r = await pool.query('INSERT INTO cupons_loja (loja_id,codigo,tipo,valor,pedido_minimo,validade,limite_total,limite_por_cliente,ativo) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *',
-        [lj.id, d.codigo, d.tipo, d.valor, d.pedido_minimo, d.validade, d.limite_total, d.limite_por_cliente, d.ativo]);
+      const r = await pool.query('INSERT INTO cupons_loja (loja_id,codigo,tipo,valor,desconto_maximo,pedido_minimo,validade,limite_total,limite_por_cliente,ativo) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *',
+        [lj.id, d.codigo, d.tipo, d.valor, d.desconto_maximo, d.pedido_minimo, d.validade, d.limite_total, d.limite_por_cliente, d.ativo]);
       res.json(r.rows[0]);
     } catch (e) { res.status(e.code === '23505' ? 400 : 500).json({ error: e.code === '23505' ? 'Tu já tens um cupom com esse código.' : e.message }); }
   });
   app.put('/loja-cupons/:id', async (req, res) => {
     const lj = lojaDe(req, res); if (!lj) return; await pronto;
     const b = req.body || {};
+    // Desligar pode sempre; criar, editar ou ligar só com o robô ligado
+    if (!(Object.keys(b).length === 1 && b.ativo === false) && !(await roboLigado(lj.id))) return res.status(403).json({ error: ROBO_PAINEL, robo_off: true });
     try {
       if (Object.keys(b).length === 1 && typeof b.ativo === 'boolean') { // só ligar/desligar
         const r = await pool.query('UPDATE cupons_loja SET ativo=$1 WHERE id=$2 AND loja_id=$3 RETURNING *', [b.ativo, req.params.id, lj.id]);
         return r.rows.length ? res.json(r.rows[0]) : res.status(404).json({ error: 'Cupom não encontrado.' });
       }
       const d = dadosDe(b); if (d.erro) return res.status(400).json({ error: d.erro });
-      const r = await pool.query('UPDATE cupons_loja SET codigo=$1,tipo=$2,valor=$3,pedido_minimo=$4,validade=$5,limite_total=$6,limite_por_cliente=$7,ativo=$8 WHERE id=$9 AND loja_id=$10 RETURNING *',
-        [d.codigo, d.tipo, d.valor, d.pedido_minimo, d.validade, d.limite_total, d.limite_por_cliente, d.ativo, req.params.id, lj.id]);
+      const r = await pool.query('UPDATE cupons_loja SET codigo=$1,tipo=$2,valor=$3,desconto_maximo=$4,pedido_minimo=$5,validade=$6,limite_total=$7,limite_por_cliente=$8,ativo=$9 WHERE id=$10 AND loja_id=$11 RETURNING *',
+        [d.codigo, d.tipo, d.valor, d.desconto_maximo, d.pedido_minimo, d.validade, d.limite_total, d.limite_por_cliente, d.ativo, req.params.id, lj.id]);
       r.rows.length ? res.json(r.rows[0]) : res.status(404).json({ error: 'Cupom não encontrado.' });
     } catch (e) { res.status(e.code === '23505' ? 400 : 500).json({ error: e.code === '23505' ? 'Tu já tens um cupom com esse código.' : e.message }); }
   });
