@@ -52,7 +52,7 @@ module.exports = function instalarCupons(ctx) {
     try {
       const cod = limparCodigo(d && d.cupom_codigo); if (!cod || !pedido) return;
       const loja = (await pool.query("SELECT id FROM users WHERE username=$1 AND role='loja'", [pedido.loja_user])).rows[0]; if (!loja) return;
-      const subtotal = r2((parseFloat(d.valor_pedido) || 0) + (parseFloat(d.desconto_promocao) || 0));
+      const subtotal = r2((parseFloat(d.valor_pedido) || 0) + (parseFloat(d.desconto_promocao) || 0) - (parseFloat(d.cashback_usado) || 0));
       const a = await avaliar(loja.id, cod, subtotal, d.telefone_cliente);
       if (!a.ok) { console.log('[CUPOM] pedido #' + pedido.id + ' com cupom ' + cod + ' que não vale mais: ' + a.motivo); return; }
       await pool.query('INSERT INTO cupons_uso (cupom_id, loja_id, order_id, telefone, desconto) VALUES ($1,$2,$3,$4,$5)', [a.cupom.id, loja.id, pedido.id, String(d.telefone_cliente || ''), a.desconto]);

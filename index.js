@@ -43,7 +43,7 @@ axios.interceptors.request.use((cfg) => {
 let _avisosLog = null; // registro dos avisos do WhatsApp do sistema (avisos_log.js)
 let _avisoLoja = null; // Avisos pro WhatsApp da loja: pedido novo e lembrete de encomenda (avisos_loja.js)
 let _minimos = null; // Pedido minimo e quantidade minima (minimos.js)
-let _cupons = null; let _carrinhos = null; // Cupons de desconto da loja (cupons.js)
+let _cupons = null; let _carrinhos = null; let _cashback = null; // Cupons de desconto da loja (cupons.js)
 let _agend = null; // Tempo de preparo e pedidos agendados (agendamento.js)
 
 // Registra um evento de aceite/cancelamento/timeout de motoboy num pedido, para
@@ -1516,6 +1516,7 @@ app.post('/orders', async (req, res) => {
   );
   const pedido = r.rows[0];
   if (_cupons && d.cupom_codigo) _cupons.registrarUso(pedido, d);
+  if (_cashback && parseFloat(d.cashback_usado) > 0) _cashback.usar(pedido, d); // desconta o cashback usado (nunca mais que o saldo)
   if (_carrinhos) _carrinhos.pedidoFeito(pedido); // tira o carrinho abandonado desse celular // conta o uso do cupom (confere de novo)
   // Notifica loja e cliente via WhatsApp bot
   try {
@@ -1859,6 +1860,8 @@ Motoboy ganha: R$ ${parseFloat(order.valor_motoboy).toFixed(2)}
       try { await pool.query("UPDATE clientes_loja SET contador_desde=$1 WHERE loja_id IN (SELECT id FROM users WHERE username=$2) AND regexp_replace(celular,'[^0-9]','','g')=regexp_replace($3,'[^0-9]','','g')", [Date.now(), order.loja_user, order.telefone_cliente]); } catch(eCliInat) { console.error('[CLIENTE_INATIVIDADE] Erro:', eCliInat.message); }
     }
 
+    if (_cashback && order && fields.status === 'entregue') _cashback.creditar(order); // cliente ganha o cashback da loja
+    if (_cashback && order && (fields.status === 'cancelado' || fields.status === 'retornado')) _cashback.estornar(order); // devolve cashback usado
     if (fields.status === 'entregue' && order.loja_user) {
       try { await pool.query('UPDATE users SET loja_total_entregues = loja_total_entregues + 1 WHERE username=$1', [order.loja_user]); } catch(eContadorEntregues) { console.error('[CONTADOR_ENTREGUES] Erro:', eContadorEntregues.message); } if (fields.status === 'entregue' && order.loja_user) { try { const lojaEmpRes = await pool.query('SELECT id FROM users WHERE username=$1', [order.loja_user]); if (lojaEmpRes.rows.length > 0) { const lojaIdEmp = lojaEmpRes.rows[0].id; if (await _descontoEmprestimoPermitido(order)) await _parcelaEmprestimoEntrega(lojaIdEmp, order); } } catch(eEmprestimoParcela) { console.error('[EMPRESTIMO_PARCELA] Erro:', eEmprestimoParcela.message); } }
     }
@@ -2807,7 +2810,22 @@ app.post('/loja-promocoes/calcular-desconto', async (req, res) => {
         cupomInfo.usado = true;
       } else if (a.ok) { cupomInfo.usado = false; cupomInfo.motivo = 'A promoção da loja já dá um desconto maior que esse cupom.'; }
     }
-    res.json({ desconto: melhorDesconto, promo: promoAplicada, cupom: cupomInfo });
+    // Cashback do cliente: soma com a promoção/cupom, mas só até zerar os produtos (a tele nunca)
+    let cashInfo = null;
+    if (_cashback && telefone) {
+      const cb = await _cashback.disponivel(loja_id, telefone);
+      if (cb.ativo) {
+        cashInfo = { ativo: true, pct: cb.pct, saldo: cb.saldo, usado: 0 };
+        if (req.body.usar_cashback && cb.saldo > 0) {
+          const usado = Math.round(Math.min(cb.saldo, Math.max(0, (parseFloat(subtotal) || 0) - melhorDesconto)) * 100) / 100;
+          if (usado > 0) {
+            cashInfo.usado = usado; melhorDesconto = Math.round((melhorDesconto + usado) * 100) / 100;
+            promoAplicada = promoAplicada ? Object.assign({}, promoAplicada, { nome: (promoAplicada.nome || 'Promoção') + ' + Cashback' }) : { nome: 'Cashback', tipo: 'desconto_produto' };
+          }
+        }
+      }
+    }
+    res.json({ desconto: melhorDesconto, promo: promoAplicada, cupom: cupomInfo, cashback: cashInfo });
   } catch(e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -5348,6 +5366,7 @@ _minimos = require('./minimos')({ app, pool, tokenDe: _tokenDe });
 _cupons = require('./cupons')({ app, pool, tokenDe: _tokenDe });
 require('./sugestao_cardapio')({ app, pool, tokenDe: _tokenDe });
 _carrinhos = require('./carrinho_abandonado')({ app, pool, tokenDe: _tokenDe });
+_cashback = require('./cashback')({ app, pool, tokenDe: _tokenDe });
 require('./wpp_sistema')({ app, axios, adminDe: _adminDe });
 _avisosLog = require('./avisos_log')({ app, pool, axios, adminDe: _adminDe });
 try { require('./limpeza_pedidos')({ app, pool, adminDe: _adminDe }); } catch (e) { console.error('[LIMPEZA PEDIDOS] não carregou:', e.message); }

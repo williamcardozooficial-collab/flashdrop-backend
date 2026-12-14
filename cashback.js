@@ -1,0 +1,132 @@
+// Cashback da loja: quando o pedido e ENTREGUE, o cliente (pelo celular) ganha
+// X% do valor dos produtos de volta, pra usar como desconto nos produtos do
+// proximo pedido nessa mesma loja. A loja arca. Nunca desconta a tele.
+// O saldo vale N dias depois da ultima compra que gerou cashback.
+module.exports = function ({ app, pool, tokenDe }) {
+  async function criar() {
+    const qs = [
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS cashback_ativo BOOLEAN DEFAULT false',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS cashback_pct NUMERIC(5,2) DEFAULT 5',
+      'ALTER TABLE users ADD COLUMN IF NOT EXISTS cashback_dias INTEGER DEFAULT 60',
+      `CREATE TABLE IF NOT EXISTS cashback_saldo (loja_id INTEGER NOT NULL, tel8 VARCHAR(8) NOT NULL, telefone VARCHAR(30),
+        saldo NUMERIC(10,2) DEFAULT 0, expira TIMESTAMPTZ, PRIMARY KEY (loja_id, tel8))`,
+      `CREATE TABLE IF NOT EXISTS cashback_mov (id SERIAL PRIMARY KEY, loja_id INTEGER NOT NULL, tel8 VARCHAR(8) NOT NULL,
+        order_id INTEGER, tipo VARCHAR(10) NOT NULL, valor NUMERIC(10,2) NOT NULL, created_at TIMESTAMPTZ DEFAULT NOW())`,
+      'CREATE UNIQUE INDEX IF NOT EXISTS cashback_mov_un ON cashback_mov (order_id, tipo) WHERE order_id IS NOT NULL'
+    ];
+    for (const q of qs) { try { await pool.query(q); } catch (e) { console.error('[CASHBACK] banco:', e.message); } }
+  }
+  const pronto = criar();
+  const r2 = (v) => Math.round((parseFloat(v) || 0) * 100) / 100;
+  const tel8De = (t) => String(t || '').replace(/\D/g, '').slice(-8);
+  async function lojaPor(ref, porUsername) {
+    const q = porUsername ? "SELECT id, cashback_ativo, cashback_pct, cashback_dias FROM users WHERE role='loja' AND username=$1"
+      : "SELECT id, cashback_ativo, cashback_pct, cashback_dias FROM users WHERE role='loja' AND (username=$1 OR id::text=$1)";
+    return (await pool.query(q, [String(ref || '')])).rows[0] || null;
+  }
+  const cfg = (l) => ({ ativo: !!(l && l.cashback_ativo), pct: parseFloat(l && l.cashback_pct) || 0, dias: parseInt(l && l.cashback_dias, 10) || 60 });
+
+  async function saldoDe(lojaId, tel) {
+    const t8 = tel8De(tel); if (t8.length < 8) return { saldo: 0, expira: null };
+    const s = (await pool.query('SELECT saldo, expira FROM cashback_saldo WHERE loja_id=$1 AND tel8=$2', [lojaId, t8])).rows[0];
+    if (!s || !s.expira || new Date(s.expira) < new Date()) return { saldo: 0, expira: null };
+    return { saldo: r2(s.saldo), expira: s.expira };
+  }
+  // Quanto do saldo da pra usar num pedido (a loja precisa estar com cashback ligado)
+  async function disponivel(lojaRef, tel) {
+    await pronto;
+    const l = await lojaPor(lojaRef); if (!l) return { ativo: false, saldo: 0 };
+    const c = cfg(l); if (!c.ativo) return { ativo: false, saldo: 0 };
+    const s = await saldoDe(l.id, tel);
+    return { ativo: true, pct: c.pct, saldo: s.saldo, expira: s.expira };
+  }
+
+  async function mover(lojaId, tel, valor, dias) {
+    const t8 = tel8De(tel);
+    const atual = await saldoDe(lojaId, tel);
+    const novo = r2(Math.max(0, atual.saldo + valor));
+    const expira = valor > 0 ? new Date(Date.now() + dias * 86400000) : (atual.expira || new Date());
+    await pool.query(`INSERT INTO cashback_saldo (loja_id, tel8, telefone, saldo, expira) VALUES ($1,$2,$3,$4,$5)
+      ON CONFLICT (loja_id, tel8) DO UPDATE SET saldo=EXCLUDED.saldo, expira=EXCLUDED.expira, telefone=EXCLUDED.telefone`, [lojaId, t8, String(tel || ''), novo, expira]);
+  }
+
+  // Pedido entregue: credita X% dos produtos (uma vez so por pedido)
+  async function creditar(order) {
+    try {
+      await pronto;
+      if (!order || tel8De(order.telefone_cliente).length < 8) return;
+      const l = await lojaPor(order.loja_user, true); const c = cfg(l);
+      if (!l || !c.ativo || c.pct <= 0) return;
+      const valor = r2((parseFloat(order.valor_pedido) || 0) * c.pct / 100);
+      if (valor <= 0) return;
+      const ins = await pool.query("INSERT INTO cashback_mov (loja_id, tel8, order_id, tipo, valor) VALUES ($1,$2,$3,'credito',$4) ON CONFLICT DO NOTHING RETURNING id",
+        [l.id, tel8De(order.telefone_cliente), order.id, valor]);
+      if (!ins.rows.length) return;
+      await mover(l.id, order.telefone_cliente, valor, c.dias);
+    } catch (e) { console.error('[CASHBACK] creditar:', e.message); }
+  }
+
+  // Pedido criado usando cashback: desconta do saldo (nunca mais que o saldo)
+  async function usar(pedido, d) {
+    try {
+      await pronto;
+      const pedidoV = r2(d && d.cashback_usado); if (pedidoV <= 0 || !pedido) return;
+      const l = await lojaPor(pedido.loja_user, true); if (!l) return;
+      const s = await saldoDe(l.id, pedido.telefone_cliente);
+      const valor = r2(Math.min(pedidoV, s.saldo)); if (valor <= 0) return;
+      const ins = await pool.query("INSERT INTO cashback_mov (loja_id, tel8, order_id, tipo, valor) VALUES ($1,$2,$3,'uso',$4) ON CONFLICT DO NOTHING RETURNING id",
+        [l.id, tel8De(pedido.telefone_cliente), pedido.id, valor]);
+      if (!ins.rows.length) return;
+      await mover(l.id, pedido.telefone_cliente, -valor, 0);
+      if (valor < pedidoV) console.log('[CASHBACK] pedido #' + pedido.id + ' pediu R$ ' + pedidoV + ' de cashback mas o saldo era R$ ' + s.saldo);
+    } catch (e) { console.error('[CASHBACK] usar:', e.message); }
+  }
+
+  // Pedido cancelado/retornado: devolve o cashback que tinha sido usado
+  async function estornar(order) {
+    try {
+      await pronto;
+      if (!order) return;
+      const u = (await pool.query("SELECT loja_id, valor FROM cashback_mov WHERE order_id=$1 AND tipo='uso'", [order.id])).rows[0]; if (!u) return;
+      const ins = await pool.query("INSERT INTO cashback_mov (loja_id, tel8, order_id, tipo, valor) VALUES ($1,$2,$3,'estorno',$4) ON CONFLICT DO NOTHING RETURNING id",
+        [u.loja_id, tel8De(order.telefone_cliente), order.id, u.valor]);
+      if (!ins.rows.length) return;
+      const l = (await pool.query('SELECT cashback_dias FROM users WHERE id=$1', [u.loja_id])).rows[0];
+      await mover(u.loja_id, order.telefone_cliente, r2(u.valor), parseInt(l && l.cashback_dias, 10) || 60);
+    } catch (e) { console.error('[CASHBACK] estornar:', e.message); }
+  }
+
+  app.get('/loja-cashback', async (req, res) => {
+    const lj = tokenDe(req, 'loja'); if (!lj) return res.status(401).json({ error: 'Entre de novo na loja.' });
+    try {
+      await pronto;
+      const l = (await pool.query('SELECT id, cashback_ativo, cashback_pct, cashback_dias FROM users WHERE id=$1', [lj.id])).rows[0];
+      const st = (await pool.query("SELECT COUNT(*)::int AS clientes, COALESCE(SUM(saldo),0) AS saldo FROM cashback_saldo WHERE loja_id=$1 AND saldo > 0 AND expira > NOW()", [lj.id])).rows[0];
+      const mv = (await pool.query("SELECT COALESCE(SUM(valor) FILTER (WHERE tipo='credito'),0) AS dado, COALESCE(SUM(valor) FILTER (WHERE tipo='uso'),0) - COALESCE(SUM(valor) FILTER (WHERE tipo='estorno'),0) AS usado FROM cashback_mov WHERE loja_id=$1 AND created_at > NOW() - interval '30 days'", [lj.id])).rows[0];
+      res.json(Object.assign(cfg(l), { clientes_com_saldo: st.clientes, saldo_em_aberto: r2(st.saldo), dado_30d: r2(mv.dado), usado_30d: r2(mv.usado) }));
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  app.post('/loja-cashback', async (req, res) => {
+    const lj = tokenDe(req, 'loja'); if (!lj) return res.status(401).json({ error: 'Entre de novo na loja.' });
+    const b = req.body || {};
+    const pct = r2(b.pct), dias = parseInt(b.dias, 10);
+    if (b.ativo && (!(pct >= 1) || pct > 20)) return res.status(400).json({ error: 'O cashback tem que ser de 1% a 20%.' });
+    if (b.ativo && (!(dias >= 7) || dias > 365)) return res.status(400).json({ error: 'A validade tem que ser de 7 a 365 dias.' });
+    try {
+      await pronto;
+      await pool.query('UPDATE users SET cashback_ativo=$2, cashback_pct=COALESCE($3, cashback_pct), cashback_dias=COALESCE($4, cashback_dias) WHERE id=$1',
+        [lj.id, !!b.ativo, pct >= 1 ? pct : null, dias >= 7 ? dias : null]);
+      res.json({ ok: true });
+    } catch (e) { res.status(500).json({ error: e.message }); }
+  });
+
+  // Publico: o cardapio pergunta o saldo do cliente
+  app.post('/cashback/saldo', async (req, res) => {
+    const b = req.body || {};
+    try { res.json(await disponivel(b.loja_id, b.telefone)); }
+    catch (e) { res.json({ ativo: false, saldo: 0 }); }
+  });
+
+  return { pronto, disponivel, creditar, usar, estornar };
+};
