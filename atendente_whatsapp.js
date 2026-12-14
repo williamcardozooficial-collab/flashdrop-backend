@@ -14,6 +14,9 @@ const TETO_SEM_PEDIDO = 40;
 const PAUSA_MS = 30 * 60 * 1000;
 const EXPIRA_MS = 30 * 60 * 1000;
 const TL = require('./tele_loja');
+const RECUPERAR_MS = 12 * 3600 * 1000; // resposta ao aviso de carrinho abandonado vale 12h
+const CARRINHO_MIN = 30; // minutos sem finalizar no cardapio pro robo avisar
+const CARRINHO_HORAS = 3; // so avisa carrinhos de ate 3h atras
 const INATIVO_MS = 10 * 60 * 1000; // cliente parado no meio do pedido: encerra e avisa
 const TIPO_EVENTO = 'premium_atendente_whatsapp';
 const LINK_CARDAPIO = 'https://flashdrop-frontend-six.vercel.app/cardapio/';
@@ -511,7 +514,8 @@ module.exports = function instalarAtendente(ctx) {
     if (s && (parseInt(s.pausado_ate, 10) || 0) > agora) return []; // loja atendendo
     if (!s) s = (await pool.query('INSERT INTO atend_sessao (loja_id, telefone, chat_id, estado, atualizado_em) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (loja_id, telefone) DO UPDATE SET chat_id=EXCLUDED.chat_id RETURNING *', [loja.id, tel, b.chatId || null, JSON.stringify({ etapa: 'novo' }), agora])).rows[0];
     let est = s.estado || {};
-    if (!est.etapa || est.etapa === 'fim' || (parseInt(s.atualizado_em, 10) || 0) < agora - EXPIRA_MS || (parseInt(s.pausado_ate, 10) || 0) > 0) est = { etapa: 'novo' };
+    const validade = est.etapa === 'recuperar' ? RECUPERAR_MS : EXPIRA_MS; // aviso de carrinho abandonado espera mais pela resposta
+    if (!est.etapa || est.etapa === 'fim' || (parseInt(s.atualizado_em, 10) || 0) < agora - validade || (parseInt(s.pausado_ate, 10) || 0) > 0) est = { etapa: 'novo' };
     let cobradas = parseInt(s.cobradas, 10) || 0;
     if (est.etapa === 'novo') cobradas = 0;
     // Conversa ja comecada: o robo termina o atendimento mesmo sem saldo (o saldo pode ficar negativo).
@@ -611,7 +615,7 @@ module.exports = function instalarAtendente(ctx) {
     const agora = Date.now();
     const r = await pool.query(`SELECT s.loja_id, s.telefone, s.atualizado_em, s.estado, u.username FROM atend_sessao s JOIN users u ON u.id=s.loja_id
       WHERE s.atualizado_em < $1 AND s.atualizado_em > $2 AND COALESCE(s.pausado_ate,0) = 0 AND u.atend_ativo = true AND u.loja_online = true
-        AND COALESCE(s.estado->>'etapa','') NOT IN ('', 'novo', 'menu', 'fim') LIMIT 30`, [agora - INATIVO_MS, agora - EXPIRA_MS]);
+        AND COALESCE(s.estado->>'etapa','') NOT IN ('', 'novo', 'menu', 'fim', 'recuperar') LIMIT 30`, [agora - INATIVO_MS, agora - EXPIRA_MS]);
     for (const x of r.rows) {
       const est = x.estado || {};
       const up = await pool.query('UPDATE atend_sessao SET estado=$4, cobradas=0 WHERE loja_id=$1 AND telefone=$2 AND atualizado_em=$3 AND COALESCE(pausado_ate,0)=0 RETURNING telefone', [x.loja_id, x.telefone, x.atualizado_em, JSON.stringify({ etapa: 'fim', nome: est.nome || null })]);
@@ -621,6 +625,60 @@ module.exports = function instalarAtendente(ctx) {
       await fecharAtendimento(x.loja_id, x.telefone, null);
     }
   }
+  // ---------- CARRINHO ABANDONADO NO CARDAPIO: o robo avisa o cliente e continua o pedido ----------
+  // So lojas com o robo ligado e online. Uma vez por carrinho. Nao avisa quem esta conversando com o robo
+  // ou com a loja. Cobra como mensagem do robo (fora do teste); sem saldo, nao avisa.
+  async function avisarCarrinhos() {
+    if (!ctx.lojaBotUrl) return 0;
+    let r;
+    try {
+      r = await pool.query(`SELECT c.id, c.loja_id, c.telefone, c.nome, c.itens FROM carrinhos_abandonados c JOIN users u ON u.id=c.loja_id
+        WHERE c.aviso_em IS NULL AND c.pedido_id IS NULL AND u.atend_ativo = true AND u.loja_online = true
+          AND c.atualizado < NOW() - ($1 || ' minutes')::interval AND c.atualizado > NOW() - ($2 || ' hours')::interval
+        ORDER BY c.atualizado ASC LIMIT 20`, [String(CARRINHO_MIN), String(CARRINHO_HORAS)]);
+    } catch (e) { return 0; } // tabela ainda nao existe
+    let enviados = 0;
+    for (const c of r.rows) {
+      try {
+        const tel = telBR(c.telefone); if (tel.length < 10) { await pool.query('UPDATE carrinhos_abandonados SET aviso_em=NOW() WHERE id=$1', [c.id]); continue; }
+        const loja = await dadosLoja(c.loja_id); if (!loja || !loja.atend_ativo || !loja.loja_online) continue;
+        const agora = Date.now();
+        const s = (await pool.query('SELECT * FROM atend_sessao WHERE loja_id=$1 AND telefone=$2', [loja.id, tel])).rows[0];
+        if (s && (parseInt(s.pausado_ate, 10) || 0) > agora) continue; // loja falando com ele
+        if (s && (parseInt(s.atualizado_em, 10) || 0) > agora - EXPIRA_MS && ['', 'novo', 'fim'].indexOf((s.estado || {}).etapa || '') === -1) continue; // conversando com o robo
+        // Itens que ainda estao no cardapio
+        const ids = (c.itens || []).map((i) => parseInt(i.id, 10)).filter((x) => x > 0);
+        const ativos = ids.length ? new Set((await pool.query('SELECT id FROM produtos WHERE loja_id=$1 AND ativo IS NOT FALSE AND id = ANY($2::int[])', [loja.id, ids])).rows.map((x) => x.id)) : new Set();
+        const car = (c.itens || []).filter((i) => ativos.has(parseInt(i.id, 10))).map((i) => ({ id: parseInt(i.id, 10), nome: nomeProd({ nome: i.nome }), preco: r2(i.preco), qtd: qtdL(i) > 1 ? qtdL(i) : undefined,
+          adicionais: Array.isArray(i.adicionais) ? i.adicionais : [], obs: String(i.obs || ''), valido_promocao: true }));
+        if (!car.length) { await pool.query('UPDATE carrinhos_abandonados SET aviso_em=NOW() WHERE id=$1', [c.id]); continue; }
+        const primeiro = String(c.nome || '').trim().split(/\s+/)[0];
+        const tot = r2(car.reduce((a, i) => a + valL(i), 0));
+        const recTxt = 'Quer que eu finalize esse pedido por aqui?\n' + n(1) + 'Sim, finalizar\n' + n(2) + 'Não, obrigado';
+        const texto = 'Oi' + (primeiro ? ' ' + primeiro : '') + '! 😊 Aqui é da *' + (loja.name || 'loja') + '*.\nVocê deixou isso no carrinho do nosso cardápio:\n\n' +
+          linhasCarrinho(car) + '\n\n*Total dos produtos: ' + reais(tot) + '*\n\n' + recTxt;
+        // Cobranca (fora do teste), igual a uma mensagem do robo numa conversa nova
+        const st = estadoLoja(loja);
+        if (!st.em_teste) {
+          const bloq = await Promise.resolve(saldoBloqueadoLoja(loja.username)).then((v) => parseFloat(v) || 0).catch(() => 0);
+          const deb = await pool.query('UPDATE users SET credit = COALESCE(credit,0) - $1 WHERE id=$2 AND COALESCE(credit,0) - $3 >= $1 RETURNING credit', [PRECO_MSG, loja.id, bloq]);
+          if (!deb.rows.length) continue; // sem saldo: nao avisa
+        }
+        const marca = await pool.query('UPDATE carrinhos_abandonados SET aviso_em=NOW() WHERE id=$1 AND aviso_em IS NULL RETURNING id', [c.id]);
+        if (!marca.rows.length) { if (!st.em_teste) await pool.query('UPDATE users SET credit = COALESCE(credit,0) + $1 WHERE id=$2', [PRECO_MSG, loja.id]); continue; }
+        const est = { etapa: 'recuperar', carrinho: car, nome: String(c.nome || '').trim().slice(0, 60) || null, recTxt };
+        await pool.query(`INSERT INTO atend_sessao (loja_id, telefone, estado, atualizado_em, cobradas, pausado_ate, motivo_pausa, acum_valor, acum_msgs, acum_inicio)
+          VALUES ($1,$2,$3,$4,$5,0,NULL,$6,$7,$8) ON CONFLICT (loja_id, telefone) DO UPDATE SET estado=EXCLUDED.estado, atualizado_em=EXCLUDED.atualizado_em, cobradas=EXCLUDED.cobradas,
+          pausado_ate=0, motivo_pausa=NULL, acum_valor=COALESCE(atend_sessao.acum_valor,0)+EXCLUDED.acum_valor, acum_msgs=COALESCE(atend_sessao.acum_msgs,0)+EXCLUDED.acum_msgs,
+          acum_inicio=COALESCE(atend_sessao.acum_inicio, EXCLUDED.acum_inicio)`,
+          [loja.id, tel, JSON.stringify(est), agora, st.em_teste ? 0 : 1, st.em_teste ? 0 : PRECO_MSG, st.em_teste ? 0 : 1, agora]);
+        try { await axios.post(ctx.lojaBotUrl + '/api/send-message', { lojaId: String(loja.username), phone: tel, message: texto }, { headers: { 'x-bot-secret': lojaBotSecret }, timeout: 30000 }); enviados++; }
+        catch (e) { console.error('[ATENDENTE] carrinho abandonado ' + tel + ':', e.message); }
+      } catch (e) { console.error('[ATENDENTE] carrinho abandonado:', e.message); }
+    }
+    return enviados;
+  }
+  if (process.env.FD_TEST !== '1') setInterval(() => { pronto.then(avisarCarrinhos).catch((e) => console.error('[ATENDENTE] carrinhos:', e.message)); }, 2 * 60 * 1000).unref();
   if (process.env.FD_TEST !== '1') setInterval(() => { pronto.then(encerrarInativos).catch((e) => console.error('[ATENDENTE] inatividade:', e.message)); }, 60 * 1000).unref();
 
   function nums(texto) { return (String(texto).match(/\d+/g) || []).map((x) => parseInt(x, 10)); }
@@ -696,15 +754,24 @@ module.exports = function instalarAtendente(ctx) {
           // Flash Drop fechada: com o "cardapio fora do horario" ligado, o pedido vai como pedido do cardapio fechado
           // (loja aceita e paga a taxa, entrega da loja, pagamento combinado com a loja). Sem ele, so o link.
           // Loja escolheu "entrega propria" (mesmo com o Flash Drop aberto): funciona igual ao fora do horario
-          const f = estadoFuncionamento(await configFuncionamento(), Date.now());
-          let cfAtivo = false; try { cfAtivo = !!((await pool.query('SELECT cardapio_fechado_ativo FROM settings WHERE id=1')).rows[0] || {}).cardapio_fechado_ativo; } catch (e) {}
-          const fdFechado = !!(f && f.aberto_agora === false);
-          est.fechado = fdFechado || (cfAtivo && loja.loja_cardapio_entrega === 'propria'); est.cfAtivo = cfAtivo;
-          if (fdFechado && !cfAtivo) { diz('No momento os pedidos estão só pelo cardápio virtual 😉\n' + linkDe(loja)); return; }
+          if (!(await prepararPedidoAqui(loja, est, diz))) return;
           return irCats(loja, est, diz);
         }
         if (x === 3) { diz('👍 Já chamei um atendente da loja. Aguarde um pouquinho que já vamos te responder!'); pausar('atendente'); est.etapa = 'fim'; return; }
         diz(msgMenu(loja)); return;
+      case 'recuperar': {
+        // Carrinho abandonado no cardapio: o robo avisou e o cliente respondeu
+        const sim = x === 1 || /^\s*(sim|s|quero|pode|bora|isso|ok|finalizar|finaliza)\b/i.test(t);
+        const nao = x === 2 || /^\s*(n[aã]o|nao quero|não quero|n)\b/i.test(t);
+        if (sim && !nao) {
+          if (!(est.carrinho || []).length) { est.etapa = 'menu'; diz(msgMenu(loja)); return; }
+          if (!(await prepararPedidoAqui(loja, est, diz))) { est.etapa = 'fim'; return; }
+          diz('Show! 😊 Vamos finalizar seu pedido.');
+          return finalizarPedido(loja, tel, est, diz);
+        }
+        if (nao) { est.carrinho = []; est.etapa = 'fim'; diz('Tudo bem! 😉 Quando quiser, é só mandar um *oi*.'); return; }
+        naoEntendi(); diz(est.recTxt || 'Responda 1️⃣ pra finalizar ou 2️⃣ se não quiser.'); return;
+      }
       case 'cats': {
         const cats = await cardapio(loja);
         if (querFinalizar(t, est)) return finalizarPedido(loja, tel, est, diz);
@@ -1053,6 +1120,18 @@ module.exports = function instalarAtendente(ctx) {
   }
   // Sugestao antes de finalizar (a loja liga e escolhe a categoria/produtos): oferece uma vez por pedido,
   // e nao oferece se o cliente ja pegou algo daquela categoria/daqueles produtos
+  // Pedido pelo robo: confere se a Flash Drop esta aberta (ou o cardapio fora do horario) e marca est.fechado
+  async function prepararPedidoAqui(loja, est, diz) {
+    // Flash Drop fechada: com o "cardapio fora do horario" ligado, o pedido vai como pedido do cardapio fechado
+    // (loja aceita e paga a taxa, entrega da loja, pagamento combinado com a loja). Sem ele, so o link.
+    // Loja escolheu "entrega propria" (mesmo com o Flash Drop aberto): funciona igual ao fora do horario
+    const f = estadoFuncionamento(await configFuncionamento(), Date.now());
+    let cfAtivo = false; try { cfAtivo = !!((await pool.query('SELECT cardapio_fechado_ativo FROM settings WHERE id=1')).rows[0] || {}).cardapio_fechado_ativo; } catch (e) {}
+    const fdFechado = !!(f && f.aberto_agora === false);
+    est.fechado = fdFechado || (cfAtivo && loja.loja_cardapio_entrega === 'propria'); est.cfAtivo = cfAtivo;
+    if (fdFechado && !cfAtivo) { diz('No momento os pedidos estão só pelo cardápio virtual 😉\n' + linkDe(loja)); return false; }
+    return true;
+  }
   async function oferecerSugestao(loja, est, diz) {
     if (!loja.atend_sug_ativo || est.sugFeita) return false;
     const cats = await cardapio(loja);
@@ -1232,5 +1311,5 @@ module.exports = function instalarAtendente(ctx) {
     } catch (e) { console.error('[ATENDENTE] cobrança Pix pedido #' + pedidoId + ':', e.message); }
   }
 
-  return { processar, PRECO_MSG, fecharAtendimento, encerrarInativos, geo: { geocodificar, reverso, bairrosDaRua, kmRota, kmGoogle } };
+  return { processar, PRECO_MSG, fecharAtendimento, encerrarInativos, avisarCarrinhos, geo: { geocodificar, reverso, bairrosDaRua, kmRota, kmGoogle } };
 };
