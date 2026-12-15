@@ -106,10 +106,20 @@ module.exports = function instalarAdminWpp(ctx) {
     return out;
   }
   const ROTULO = { loja: '🏪 Loja', motoboy: '🏍️ Motoboy' };
+  // endereço do cadastro vem guardado como JSON ({"rua","num","comp","bairro","cidade"}); mostra igual ao painel
+  function enderecoBonito(a) {
+    if (!a) return '';
+    let o = a;
+    if (typeof a === 'string') { const t = a.trim(); if (t[0] !== '{') return a; try { o = JSON.parse(t); } catch (e) { return a; } }
+    if (!o || typeof o !== 'object') return String(a);
+    const rua = [o.rua, o.num || o.numero].filter(Boolean).join(', ');
+    const linha1 = [rua, o.comp || o.compl || o.complemento].filter(Boolean).join(' ');
+    return [linha1, o.bairro, o.cidade].filter(Boolean).join(' — ');
+  }
   function textoCadastro(u, titulo, maisDepois) {
     const l = (rot, v) => (v ? '\n' + rot + ': ' + limpo(v) : '');
     return (titulo || '📋 *Cadastro pendente*') + ' #' + u.id + '\n\n' + (ROTULO[u.role] || u.role) + ': *' + limpo(u.name) + '*' +
-      l('👤 Usuário', u.username) + l('📱 Telefone', u.phone) + l('🪪 CPF', u.cpf) + l('📍 Endereço', u.address) + l('🛵 Veículo', u.role === 'motoboy' ? u.vehicle : '') +
+      l('👤 Usuário', u.username) + l('📱 Telefone', u.phone) + l('🪪 CPF', u.cpf) + l('📍 Endereço', enderecoBonito(u.address)) + l('🛵 Veículo', u.role === 'motoboy' ? u.vehicle : '') +
       (u.created_at ? '\n🕒 Cadastrado em ' + hora(u.created_at) : '') +
       '\n\n' + n(1) + '✅ Aprovar\n' + n(2) + '❌ Recusar' + (maisDepois ? '\n' + n(3) + '⏭️ Ver o próximo cadastro' : '') + '\n' + n(0) + 'Voltar';
   }
